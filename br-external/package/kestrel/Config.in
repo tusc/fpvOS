@@ -2,6 +2,7 @@ config BR2_PACKAGE_KESTREL
 	bool "kestrel"
 	depends on BR2_PACKAGE_HAS_LIBEGL
 	depends on BR2_PACKAGE_HAS_LIBGLES
+	depends on BR2_TOOLCHAIN_HAS_THREADS # alsa-lib
 	select BR2_PACKAGE_FFMPEG
 	select BR2_PACKAGE_CAIRO
 	select BR2_PACKAGE_CAIRO_PNG
@@ -9,5 +10,7 @@ config BR2_PACKAGE_KESTREL
 	select BR2_PACKAGE_FREETYPE
 	select BR2_PACKAGE_PIXMAN
 	select BR2_PACKAGE_LIBPNG
+	select BR2_PACKAGE_ALSA_LIB # HDMI Sound
+	select BR2_PACKAGE_VO_AACENC # Audio Record
 	help
 	  kestrel-gnd: the fpvOS ground/goggle FPV application.

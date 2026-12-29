@@ -1,0 +1,479 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 18:07:36 +0000
+Subject: [PATCH] VRX Pro: DVR > Audio Record and HDMI Sound
+
+The air unit's microphone, wired up: its packets go to the recorder and to
+the HDMI player, and it is asked for them (sky cmd 43) while either takes
+them. Asked again after 5 s of nothing, as an air unit starts with the
+microphone off after every battery change, and told off once at the start,
+as it goes on sending through a restart of this receiver. Both rows OFF by
+default, and hidden while the receiver is ANALOG.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tt97jhuT1f1GohhAhBYs3S
+---
+ CMakeLists.txt                    | 17 ++++++------
+ app/ascent_controls.cpp           |  2 +-
+ app/audio_request.hpp             | 46 +++++++++++++++++++++++++++++++
+ app/main.cpp                      |  6 ++++
+ app/wiring.cpp                    | 29 +++++++++++++++++++
+ dvr/aac_encoder.cpp               |  2 ++
+ dvr/aac_encoder.hpp               |  1 +
+ hud/osd_menu_rows.cpp             | 26 +++++++++++++++++
+ radio/ar8030_link.hpp             |  2 ++
+ sound/hdmi_player.cpp             |  4 +++
+ sound/hdmi_player.hpp             |  4 +++
+ sound/settings.hpp                | 12 ++++++++
+ tools/test/audio_request_test.cpp | 35 +++++++++++++++++++++++
+ ui/menu_caps.hpp                  |  1 +
+ ui/menu_rows.cpp                  |  3 ++
+ ui/menu_rows.hpp                  |  2 +-
+ ui/menu_rows_tests.cpp            |  6 ++++
+ 17 files changed, 188 insertions(+), 10 deletions(-)
+ create mode 100644 app/audio_request.hpp
+ create mode 100644 sound/settings.hpp
+ create mode 100644 tools/test/audio_request_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 642349d..a14a219 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -224,7 +224,12 @@ else()
+ endif()
+ kestrel_module(dvr FOLDERS dvr DEPS platform system
+     SOURCES dvr/camera_track.cpp dvr/rec_tracks.cpp dvr/h264_cfr.cpp dvr/hevc_repair.cpp dvr/dvr.cpp dvr/dvr_sink.cpp dvr/writer.cpp dvr/mp4.cpp
+-            dvr/dvr_library.cpp dvr/dvr_recover.cpp dvr/screenshot.cpp)
++            dvr/dvr_library.cpp dvr/dvr_recover.cpp dvr/screenshot.cpp dvr/aac_encoder.cpp dvr/mic_track.cpp
++    LIBS ${_aac_libs})
++if(_aac_libs)
++    target_compile_definitions(kg_dvr PRIVATE KESTREL_HAVE_VO_AACENC)
++    target_include_directories(kg_dvr PRIVATE ${VO_AACENC_INCLUDE_DIR})
++endif()
+ # The air unit's microphone on the HDMI output. alsa-lib is optional: without
+ # it the player is a stub that says so (HdmiPlayer::available()), and a host
+ # build needs nothing installed. On dvr for the G.726 decoder alone.
+@@ -238,11 +243,6 @@ if(ALSA_FOUND)
+     target_include_directories(kg_sound PRIVATE ${ALSA_INCLUDE_DIRS})
+ else()
+     message(STATUS "alsa-lib not found - no microphone audio on HDMI")
+-            dvr/dvr_library.cpp dvr/dvr_recover.cpp dvr/screenshot.cpp dvr/aac_encoder.cpp dvr/mic_track.cpp
+-    LIBS ${_aac_libs})
+-if(_aac_libs)
+-    target_compile_definitions(kg_dvr PRIVATE KESTREL_HAVE_VO_AACENC)
+-    target_include_directories(kg_dvr PRIVATE ${VO_AACENC_INCLUDE_DIR})
+ endif()
+ # The UI's model (ui/): the menu, the HUD's data and what it looks like,
+ # engine-independent - no GPU, no toolkit. Two engines draw it, each on its
+@@ -257,7 +257,7 @@ target_compile_options(kg_ui PRIVATE -Wall -Wextra -Wpedantic)
+ # What every receiver's screen menus say alike (Refresh Sync, Calibrate
+ # Screen), made from what its display reports: headers only.
+ kestrel_module(screen FOLDERS screen DEPS display ui)
+-kestrel_module(hud FOLDERS hud icons DEPS ui screen bsp render msp display platform dvr region system
++kestrel_module(hud FOLDERS hud icons DEPS ui screen bsp render msp display platform dvr sound region system
+     SOURCES hud/gallery.cpp hud/osd_gallery.cpp hud/osd_screen.cpp
+             hud/osd_images.cpp hud/osd_frame.cpp hud/osd_video.cpp hud/osd_radio.cpp hud/osd_menu_rows.cpp hud/osd_calibrate.cpp hud/osd_prompt.cpp hud/osd_keys.cpp hud/osd_ui.cpp
+             hud/hud_idle.cpp hud/hud_analog.cpp hud/hud_strip.cpp hud/hud_arena.cpp hud/hud_betaflight.cpp hud/hud_tricks.cpp hud/hud_trick_library.cpp
+@@ -276,7 +276,7 @@ kestrel_module(web FOLDERS web DEPS hud httpd
+     SOURCES web/webstream.cpp)
+ # app/ holds both mains: main.cpp on the VRX Pro's engine (through web),
+ # ascent_main.cpp on the AR9311s' LVGL one.
+-kestrel_module(app FOLDERS app DEPS web radio ui_lvgl analog)
++kestrel_module(app FOLDERS app DEPS web radio ui_lvgl analog sound)
+ kestrel_module(splash FOLDERS splash DEPS display)
+ 
+ # kestrel-gnd: main and the wiring, on every part.
+@@ -411,6 +411,7 @@ if(KESTREL_TESTS)
+     kestrel_test(rec_unified_test dvr base)   # the unified recording: GPMF + JSON tracks, recovery
+     kestrel_test(overlay_recording_test dvr ui base)   # the overlay track's encoder follows REC, both receivers
+     kestrel_test(strips_recording_test dvr base)   # STREAM recordings from the joined strips: the screen first, no air switch
++    kestrel_test(audio_request_test)   # app/audio_request.hpp: header only
+     kestrel_test(hdmi_player_test sound)   # the microphone on HDMI: jitter, drift, loss; the player without a card
+     kestrel_test(mic_track_test dvr base)      # the air unit's microphone in a recording: where its packets go
+     # The microphone in the other recorder's files (the AR9311s'), which this build does not have.
+diff --git a/app/ascent_controls.cpp b/app/ascent_controls.cpp
+index 8d78db6..9187880 100644
+--- a/app/ascent_controls.cpp
++++ b/app/ascent_controls.cpp
+@@ -13,7 +13,7 @@ void Controls::menu_caps(kestrel_ui::Model& model, bool beeper) {
+     model.menu.hud.card_logs = true;
+     model.menu.display.no_signal = true;
+     // DVR > Audio Record: the AR9311 recorder takes the air unit's
+-    // microphone (dvr/stream_recorder.cpp); the VRX Pro's does not.
++    // microphone (dvr/stream_recorder.cpp).
+     model.menu.dvr.audio_record = true;
+ }
+ 
+diff --git a/app/audio_request.hpp b/app/audio_request.hpp
+new file mode 100644
+index 0000000..ffbf078
+--- /dev/null
++++ b/app/audio_request.hpp
+@@ -0,0 +1,46 @@
++#pragma once
++// When to ask the air unit for its microphone (sky cmd 43, Ar8030Link::
++// set_audio_send), for the recording and the HDMI sound together. Pure, no
++// clock: tick() is told the time.
++#include <cstdint>
++
++namespace app {
++
++class AudioRequest {
++public:
++    enum Ask { None, On, Off };
++    static constexpr uint64_t kAgainUs = 5000000;
++    // wanted: something here takes the sound now. packets: how many have come
++    // so far. The answer is what to send, once.
++    Ask tick(bool wanted, uint64_t packets, uint64_t now_us) {
++        if (!started_) {
++            // An air unit goes on sending through a restart of this receiver,
++            // which has forgotten that it asked: said once at the start.
++            started_ = true;
++            on_ = wanted;
++            asked_us_ = now_us;
++            packets_ = packets;
++            return wanted ? On : Off;
++        }
++        if (wanted != on_) {
++            on_ = wanted;
++            asked_us_ = now_us;
++            packets_ = packets;
++            return wanted ? On : Off;
++        }
++        if (!on_) return None;
++        // Nothing for a while: the air unit was restarted (it starts with the
++        // microphone off), or the ask was lost. Again, without end - a battery
++        // may be changed at any time - but no more than one at a time.
++        if (packets != packets_) { packets_ = packets; asked_us_ = now_us; return None; }
++        if (now_us - asked_us_ < kAgainUs) return None;
++        asked_us_ = now_us;
++        return On;
++    }
++
++private:
++    bool started_ = false, on_ = false;
++    uint64_t asked_us_ = 0, packets_ = 0;
++};
++
++}  // namespace app
+diff --git a/app/main.cpp b/app/main.cpp
+index ece8c21..f776970 100644
+--- a/app/main.cpp
++++ b/app/main.cpp
+@@ -34,6 +34,8 @@
+ #include "radio/settings.hpp"
+ #include "render/gl_context.hpp"   // g_disable_gl
+ #include "httpd/settings.hpp"
++#include "sound/hdmi_player.hpp"
++#include "sound/settings.hpp"
+ #include "web/webstream.hpp"
+ 
+ // The settings file: loaded first thing in main(), and handed to each part
+@@ -240,6 +242,10 @@ int main(int argc, char **argv)
+         g_settings, codec, dvr_framerate > 0 ? dvr_framerate : 60, dvr_format, &signal_stop,
+         g_settings.get(dvr::setting::dvr_dir));
+     dvr_lib::set_dir(g_settings.get(dvr::setting::dvr_dir));
++    // The air unit's microphone (app/wiring.cpp): in the recordings, and on
++    // the screen's speakers.
++    DvrRecorder::instance().set_audio_enabled(g_settings.get(dvr::setting::dvr_audio_record));
++    if (sound::HdmiPlayer::available()) sound::hdmi_player().set_level(g_settings.get(sound::setting::hdmi_sound));
+ 
+     // Live video in a browser: http://<goggle>/ on the USB link or WiFi.
+     WebStream::instance().set_radio(&radio_model.radio());
+diff --git a/app/wiring.cpp b/app/wiring.cpp
+index 9495bba..c59f346 100644
+--- a/app/wiring.cpp
++++ b/app/wiring.cpp
+@@ -1,4 +1,5 @@
+ #include "app/wiring.hpp"
++#include "app/audio_request.hpp"
+ #include "app/overlay_recording.hpp"
+ #include "app/recording_header.hpp"
+ 
+@@ -10,6 +11,7 @@
+ #include "radio/ar8030_link.hpp"
+ #include "radio/bb_watchdog.hpp"
+ #include "radio/model.hpp"
++#include "sound/hdmi_player.hpp"
+ 
+ #include <chrono>
+ #include <thread>
+@@ -71,7 +73,34 @@ void run_hd(radio::Model& model, const Ar8030Config& cfg, Settings& settings,
+                 }
+             });
+         }
++        // The air unit's microphone: its packets to the recording and to the
++        // HDMI sound, asked for (and looked for in the radio's streams) only
++        // while one of them takes them. The two choose for themselves: each
++        // drops what it has no use for.
++        std::atomic<uint64_t> audio_packets{0};
++        link->set_audio_sink([&audio_packets](const uint8_t* data, size_t len, int) {
++            audio_packets++;
++            DvrRecorder::instance().feed_audio(data, len);
++            sound::hdmi_player().feed(data, len);
++        });
++        std::thread audio_thread([&] {
++            app::AudioRequest request;
++            while (!hd_stop) {
++                const bool wanted = DvrRecorder::instance().audio_session() || sound::hdmi_player().level() > 0;
++                // One waiting for the link is enough: they queue up without it.
++                const bool linked = link->linked();
++                if (linked) {
++                    const app::AudioRequest::Ask ask = request.tick(wanted, audio_packets, dvr::rec_now_us());
++                    if (ask == app::AudioRequest::On) link->set_audio_scan(true);   // before the first can come
++                    if (ask != app::AudioRequest::None) link->set_audio_send(ask == app::AudioRequest::On);
++                    if (ask == app::AudioRequest::Off) link->set_audio_scan(false);
++                }
++                std::this_thread::sleep_for(std::chrono::milliseconds(50));
++            }
++        });
+         link->run();
++        hd_stop = true;   // run() may end by itself
++        audio_thread.join();
+         overlay_quit = true;
+         if (overlay_thread.joinable()) overlay_thread.join();
+         overlay.reset();
+diff --git a/dvr/aac_encoder.cpp b/dvr/aac_encoder.cpp
+index 2204b65..bf60076 100644
+--- a/dvr/aac_encoder.cpp
++++ b/dvr/aac_encoder.cpp
+@@ -19,6 +19,7 @@ struct AacEncoder::Impl {
+     VO_CODEC_INIT_USERDATA user{};
+ };
+ 
++bool AacEncoder::built_in() { return true; }
+ AacEncoder::AacEncoder() : impl_(new Impl) {
+     voGetAACEncAPI(&impl_->api);
+     impl_->mem.Alloc = cmnMemAlloc;
+@@ -75,6 +76,7 @@ bool AacEncoder::encode(const int16_t* pcm, std::vector<uint8_t>& out) {
+ // No vo-aacenc in this build: ok() stays false, recordings are
+ // video-only (aac_encoder.hpp).
+ struct AacEncoder::Impl {};
++bool AacEncoder::built_in() { return false; }
+ AacEncoder::AacEncoder() = default;
+ AacEncoder::~AacEncoder() = default;
+ bool AacEncoder::encode(const int16_t*, std::vector<uint8_t>& out) {
+diff --git a/dvr/aac_encoder.hpp b/dvr/aac_encoder.hpp
+index a3c64f3..d903c30 100644
+--- a/dvr/aac_encoder.hpp
++++ b/dvr/aac_encoder.hpp
+@@ -34,6 +34,7 @@ public:
+     AacEncoder& operator=(const AacEncoder&) = delete;
+ 
+     bool ok() const { return handle_ != nullptr; }
++    static bool built_in();   // vo-aacenc is in this build
+     // Encode exactly kFrameSamples mono samples; one raw AAC frame
+     // into `out` (cleared first). False on encoder failure.
+     bool encode(const int16_t* pcm, std::vector<uint8_t>& out);
+diff --git a/hud/osd_menu_rows.cpp b/hud/osd_menu_rows.cpp
+index 6fa5f93..c5eb872 100644
+--- a/hud/osd_menu_rows.cpp
++++ b/hud/osd_menu_rows.cpp
+@@ -14,6 +14,9 @@
+ #include "display/screen_profile.hpp"
+ #include "display/screen_rescue.hpp"
+ #include "base/camera_lead.hpp"
++#include "dvr/aac_encoder.hpp"
++#include "sound/hdmi_player.hpp"
++#include "sound/settings.hpp"
+ 
+ #include <algorithm>
+ #include <cstdarg>
+@@ -269,6 +272,10 @@ kestrel_ui::DvrCaps OSD::dvr_caps() const {
+     // REC starts and stops; the gallery has its own side of the menu.
+     // When Signal Lost: where the analog receiver is (its screen recordings).
+     caps.on_loss = analog_offered();
++    // The air unit's microphone: not while the receiver is ANALOG, whose
++    // picture comes from another air unit.
++    caps.audio_record = dvr::AacEncoder::built_in() && !analog_on();
++    caps.hdmi_sound = sound::HdmiPlayer::available() && !analog_on();
+     return caps;
+ }
+ 
+@@ -565,6 +572,14 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
+     }
+     if (analog_offered())
+         setting("dvr_on_loss", dvr_on_loss_, {{0, "KEEP"}, {1, "PAUSE"}}, true);
++    setting("dvr_audio_record", settings_.get(dvr::setting::dvr_audio_record) ? 1 : 0, {{0, "OFF"}, {1, "ON"}}, true);
++    {
++        const int level = sound::hdmi_player().level();
++        ReceiverControl& c = setting("hdmi_sound", level, {{0, "OFF"}, {1, "LOW"}, {2, "MEDIUM"}, {3, "HIGH"}}, true);
++        // Why nothing is heard, where the player knows.
++        if (const std::string why = sound::hdmi_player().problem(); !why.empty())
++            c.warning = "No sound: " + why + ". It takes an Ascent Lite+ on this version, and a screen with sound.";
++    }
+     kestrel_ui::dvr_storage_controls(b, dvr_dir_, dvr_free_bytes(dvr_dir_.c_str()));
+     {
+         const bool dvr_tab = ui_.menu_open && ui_.side == 0 && ui_.tab == kTabDvr;
+@@ -631,6 +646,17 @@ bool OSD::ui_own_apply(const std::string& id, int value) {
+         settings_.set(hud::setting::hud_analog, analog_hud);
+         return true;
+     }
++    if (id == "dvr_audio_record") {
++        settings_.set(dvr::setting::dvr_audio_record, value != 0);
++        DvrRecorder::instance().set_audio_enabled(value != 0);   // from the next recording on
++        return true;
++    }
++    if (id == "hdmi_sound") {
++        const int level = std::clamp(value, 0, 3);
++        settings_.set(sound::setting::hdmi_sound, level);
++        sound::hdmi_player().set_level(level);
++        return true;
++    }
+     if (id == "dvr_on_loss") {
+         dvr_on_loss_ = value != 0;
+         settings_.set(dvr::setting::dvr_on_loss, dvr_on_loss_);
+diff --git a/radio/ar8030_link.hpp b/radio/ar8030_link.hpp
+index de8b176..edd6794 100644
+--- a/radio/ar8030_link.hpp
++++ b/radio/ar8030_link.hpp
+@@ -80,6 +80,8 @@ class Ar8030Link : public radio::Link, private radio::VideoOut::Source {
+         // audio recording is running: with it off neither entrance is
+         // walked for audio at all. Any thread.
+         void set_audio_scan(bool on) { audio_scan_ = on; }
++        // Linked to an air unit now. Any thread.
++        bool linked() const { return link_state_.load() == 2; }
+         // Ask the air unit to start/stop sending audio (sky cmd 43,
+         // through the reliable settings queue). Any thread.
+         void set_audio_send(bool on) { request_setting(radio::CAM_AUDIO_SEND, on ? 1 : 0); }
+diff --git a/sound/hdmi_player.cpp b/sound/hdmi_player.cpp
+index 6f92d0c..ef8278f 100644
+--- a/sound/hdmi_player.cpp
++++ b/sound/hdmi_player.cpp
+@@ -341,4 +341,8 @@ std::string HdmiPlayer::problem() const { return impl_->level.load() ? "NOT IN T
+ 
+ namespace sound {
+ int HdmiPlayer::level() const { return impl_->level.load(); }
++HdmiPlayer& hdmi_player() {
++    static HdmiPlayer* const player = new HdmiPlayer;
++    return *player;
++}
+ }  // namespace sound
+diff --git a/sound/hdmi_player.hpp b/sound/hdmi_player.hpp
+index 51616cf..0a0d614 100644
+--- a/sound/hdmi_player.hpp
++++ b/sound/hdmi_player.hpp
+@@ -39,4 +39,8 @@ private:
+     std::unique_ptr<Impl> impl_;
+ };
+ 
++// The receiver's one player: the menu sets its level, the radio feeds it.
++// Never freed, as the radio may feed it to the end.
++HdmiPlayer& hdmi_player();
++
+ }  // namespace sound
+diff --git a/sound/settings.hpp b/sound/settings.hpp
+new file mode 100644
+index 0000000..0e6131c
+--- /dev/null
++++ b/sound/settings.hpp
+@@ -0,0 +1,12 @@
++#pragma once
++// The sound's settings (see Setting, base/settings.hpp).
++#include "base/settings.hpp"
++
++namespace sound::setting {
++
++// DVR > HDMI Sound: the air unit's microphone on the screen's speakers,
++// 0 off, 1 low, 2 medium, 3 high (HdmiPlayer::set_level). Off by default:
++// nothing is asked of the air unit, and the sound card is left alone.
++inline constexpr Setting<int> hdmi_sound{"hdmi_sound", 0};
++
++}  // namespace sound::setting
+diff --git a/tools/test/audio_request_test.cpp b/tools/test/audio_request_test.cpp
+new file mode 100644
+index 0000000..c945529
+--- /dev/null
++++ b/tools/test/audio_request_test.cpp
+@@ -0,0 +1,35 @@
++// When the air unit is asked for its microphone (app/audio_request.hpp).
++#include "app/audio_request.hpp"
++
++#include <cstdio>
++
++static int failed = 0;
++static void check(bool ok, const char* what) {
++    if (!ok) { printf("FAIL: %s\n", what); failed++; }
++}
++
++int main() {
++    using R = app::AudioRequest;
++    constexpr uint64_t s = 1000000;
++    {
++        R r;
++        check(r.tick(false, 0, 1 * s) == R::Off, "off said once at the start: an air unit left on by the run before");
++        check(r.tick(false, 0, 100 * s) == R::None, "and never again");
++        check(r.tick(true, 0, 101 * s) == R::On, "wanted: asked at once");
++        check(r.tick(true, 0, 105 * s) == R::None, "not again within 5 s");
++        check(r.tick(true, 0, 106 * s) == R::On, "again after 5 s of nothing");
++        check(r.tick(true, 0, 107 * s) == R::None, "once");
++        uint64_t n = 0;
++        for (int i = 0; i < 100; i++) check(r.tick(true, ++n, (108 + i) * s) == R::None, "not while packets come");
++        check(r.tick(true, n, 211 * s) == R::None, "a short gap");
++        check(r.tick(true, n, 212 * s) == R::On, "the air unit restarted: asked again");
++        check(r.tick(false, n, 213 * s) == R::Off, "not wanted any more: off");
++        check(r.tick(false, n + 3, 300 * s) == R::None, "late packets change nothing");
++    }
++    {
++        R r;
++        check(r.tick(true, 0, 0) == R::On, "wanted from the start");
++    }
++    if (!failed) printf("audio request: ok\n");
++    return failed != 0;
++}
+diff --git a/ui/menu_caps.hpp b/ui/menu_caps.hpp
+index a3e0be7..2e5f86e 100644
+--- a/ui/menu_caps.hpp
++++ b/ui/menu_caps.hpp
+@@ -74,6 +74,7 @@ struct DvrCaps {
+     bool whole_card = false;     // Format erases the whole SD card, not the recordings partition
+     bool on_loss = false;        // When Signal Lost: a screen recording paused while no picture comes
+     bool audio_record = false;   // an Audio Record row: this receiver records the air unit's microphone
++    bool hdmi_sound = false;     // an HDMI Sound row: this receiver plays it on the screen's speakers
+ };
+ // The analog receiver (the VRX Pro's AnalogAscention), where it is installed.
+ // While it is on, the air unit's blade holds its tabs: VIDEO its picture,
+diff --git a/ui/menu_rows.cpp b/ui/menu_rows.cpp
+index 577a999..bc5be77 100644
+--- a/ui/menu_rows.cpp
++++ b/ui/menu_rows.cpp
+@@ -494,6 +494,9 @@ std::vector<MenuRow> dvr_rows(const DvrCaps& caps, const UiPreferences& p) {
+     if (caps.audio_record)
+         rows.push_back(external("dvr_audio_record", "Audio Record",
+             "Record the air unit's microphone with the video. Takes effect at the next recording."));
++    if (caps.hdmi_sound)
++        rows.push_back(external("hdmi_sound", "HDMI Sound",
++            "Play the air unit's microphone on the screen or glasses, as loud as this."));
+     if (caps.gallery)
+         rows.push_back(external("gallery", "Gallery", "Browse and play recordings."));
+     rows.push_back(external("folder", "Folder", "Where recordings are written."));
+diff --git a/ui/menu_rows.hpp b/ui/menu_rows.hpp
+index 0b7e47c..1d62534 100644
+--- a/ui/menu_rows.hpp
++++ b/ui/menu_rows.hpp
+@@ -77,7 +77,7 @@ std::vector<MenuRow> video_rows(const VideoCaps& caps);
+ // Firmware, [Link Profile], Auto Standby. All external.
+ std::vector<MenuRow> radio_rows(const RadioCaps& caps);
+ 
+-// DVR: Source, [Recording], Record on Arm, [Audio Record], [Gallery], Folder,
++// DVR: Source, [Recording], Record on Arm, [Audio Record], [HDMI Sound], [Gallery], Folder,
+ // Space Left, then Format SD Card or Format DVR, [When Signal Lost]. All
+ // external but Record on Arm (a UI
+ // preference, rec_on_arm): the recorder gives the values. Source is editable
+diff --git a/ui/menu_rows_tests.cpp b/ui/menu_rows_tests.cpp
+index aa00f46..70b6c31 100644
+--- a/ui/menu_rows_tests.cpp
++++ b/ui/menu_rows_tests.cpp
+@@ -284,6 +284,12 @@ int main() {
+         ascent.audio_record = true;
+         check(names(dvr_rows(ascent)) == "Source, Recording, Record on Arm, Audio Record, Gallery, Folder, Space Left, USB Storage, Format SD Card", "DVR on the AR9311s");
+         check(!find(dvr_rows(dvr), "dvr_audio_record"), "no Audio Record where the receiver cannot record audio");
++        check(!find(dvr_rows(ascent), "hdmi_sound"), "no HDMI Sound where the receiver cannot play it");
++        {
++            DvrCaps vrx = dvr;
++            vrx.audio_record = vrx.hdmi_sound = true;
++            check(names(dvr_rows(vrx)) == "Source, Record on Arm, Audio Record, HDMI Sound, Folder, Space Left, USB Storage, Format DVR", "DVR on the VRX Pro");
++        }
+         {
+             UiPreferences on; on.rec_on_arm = true;
+             const std::vector<MenuRow> armed_rows = dvr_rows(ascent, on);   // kept: `row` points into it

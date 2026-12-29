@@ -33,6 +33,12 @@ KESTREL_SITE_METHOD = git
 KESTREL_LICENSE = GPL-3.0
 KESTREL_LICENSE_FILES = LICENSE
 
+# The *.patch files beside this one are applied on top (not to an
+# OVERRIDE_SRCDIR checkout, nor to the AR9311 receivers' runtime, which
+# scripts/native-runtime.sh builds from the pin alone): the air unit's
+# microphone, 0001 being gehee/kestrel-gnd#51. Once kestrel-gnd has them, move
+# the pin and delete them.
+#
 # The pin. Written by scripts/release.sh at release time - a tag from then on.
 KESTREL_PIN = 9b91b6d1a4765f3cc7a1df269665cac6571f286c
 
@@ -52,6 +58,10 @@ KESTREL_DEPENDENCIES = ffmpeg cairo libdrm freetype pixman libpng rockchip-mpp f
 # The GL stack kestrel's CMake looks for (egl, glesv2, gbm): Mesa's or libmali's,
 # whichever provides them - built before kestrel either way.
 KESTREL_DEPENDENCIES += libegl libgles libgbm
+# The air unit's microphone: alsa-lib plays it over HDMI, vo-aacenc encodes it
+# for the recordings. kestrel's CMake builds without either when it does not
+# find it, so both have to be there first.
+KESTREL_DEPENDENCIES += alsa-lib vo-aacenc
 # The baseband client library: ar-libre's when the image has it, the vendor's
 # (through fpvos-vendor-libs) otherwise. Same API and name either way.
 ifeq ($(BR2_PACKAGE_AR_LIBRE),y)

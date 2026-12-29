@@ -93,6 +93,8 @@ row (like Bind) runs when you press OK.
 | | ADVANCED › Refresh Sync | OFF · ON · FREE: the screen's refresh follows the camera |
 | | ADVANCED › Sync Margin | 0 to 4 ms, only while Refresh Sync is on |
 | **DVR** | Source | FPV · SCREEN |
+| | Audio Record | OFF · ON: [the air unit's microphone](#the-air-units-microphone) in the recordings |
+| | HDMI Sound | OFF · LOW · MEDIUM · HIGH: the same microphone, played on the screen or glasses |
 | | Folder, Space Left | read-only |
 | **SYSTEM** | Build, Version, Decoder | read-only |
 | | Screen Mode | Auto, or a mode your screen offers (`WxH @ N Hz`) |
@@ -217,6 +219,20 @@ itself once to finish it).
 
 **The goggle deletes your oldest recordings** (the `fpvOS_` files) before a new
 one starts if less than 300 MB is free. Copy flights you want to keep.
+
+### The air unit's microphone
+
+With a VRX Pro and an **Ascent Lite+**, both on this version of fpvOS, the goggle
+can record and play the Lite+'s microphone. The Lite has none. **This has not been
+tested on hardware yet.** Both settings are OFF by default:
+
+- **DVR › Audio Record** adds the sound to the recordings, with either
+  **Source**, from the next recording on.
+- **DVR › HDMI Sound** plays it live on the screen or glasses, if they have
+  speakers or a headphone output. LOW, MEDIUM and HIGH are the volume. The sound
+  is about a tenth to a quarter of a second behind the picture.
+
+No sound? See [Troubleshooting](TROUBLESHOOTING.md#recording-and-the-gallery).
 
 ### The gallery
 

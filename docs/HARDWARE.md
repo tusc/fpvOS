@@ -27,6 +27,7 @@ picture has too many artifacts to fly.
 | Flight controller telemetry and Betaflight OSD over MSP | ✅ | ✅ | ✅ |
 | Bitrate up to 40 Mbit/s, with a cap from the receiver | ✅ | ✅ | ✅ |
 | Automatic 40 MHz width | ✅ | ✅ | ✅ |
+| Microphone, sent to an Ascent VRX Pro | — | built in, not tested on hardware yet | — |
 | AUTO TX power, up to the unit's own top level | ✅ 19 dBm | ✅ 26 dBm | ✅ 23 dBm |
 | Thermal back-off: low power on the bench, TX capped in flight | ✅ | ✅ | ✅ |
 | Bridge mode: the radio over USB for another device | ✅ | ✅ | ✅ kept across reboots |
@@ -44,6 +45,8 @@ picture has too many artifacts to fly.
 | Canopy HUD, Betaflight OSD, five themes | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Stats screen: latency per stage, link, temperatures | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | DVR to the SD card, gallery (play, seek, delete) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| DVR › Audio Record: the Lite+'s microphone in the recordings | built in, not tested on hardware yet | ❌ | ❌ | ❌ | ❌ | ❌ |
+| DVR › HDMI Sound: the Lite+'s microphone, live | built in, not tested on hardware yet | ❌ no HDMI audio driver | ❌ no HDMI audio driver | — | — | ❌ no HDMI audio driver |
 | DVR › Format | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | RADIO › Link Profile (LOW LATENCY, BALANCED, QUALITY) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Channel FIXED, AUTO and AUTO HOP | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |

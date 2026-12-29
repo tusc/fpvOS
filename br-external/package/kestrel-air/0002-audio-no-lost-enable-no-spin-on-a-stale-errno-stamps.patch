@@ -1,0 +1,458 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 17:44:29 +0000
+Subject: [PATCH] audio: no lost enable, no spin on a stale errno, stamps right
+ after a drop
+
+- An enable that came while the thread was ending was lost: want_on was
+  read and thread_running cleared in two steps. Both under the lock now.
+- A pthread_create that failed left thread_running set, and no later
+  enable could start audio until a restart.
+- AI_GET_FRAME's own error codes do not set errno, but errno was looked at
+  for them too: one left at EAGAIN or ETIMEDOUT by another call (a radio
+  write, say) turned a dead device into a loop without a pause. Only for
+  a -1 now.
+- No frame for 3 s: the session starts over. The ground's repeated enable
+  cannot help there, the thread being up already.
+- Packets are stamped by the samples counted, which leaves out what the
+  driver dropped while a send waited for the radio (its queue is 640 ms, one
+  send can take as long). From then on the stamps were early, and the
+  recorded sound ahead of the picture. They are moved on by what was
+  dropped. With nothing dropped they are what they were.
+
+make test runs the thread on a simulated driver (tests/audio/capture.c).
+The ioctls, their order and the packets are unchanged. Not run on a unit.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tt97jhuT1f1GohhAhBYs3S
+---
+ Makefile              |   3 +
+ docs/architecture.md  |   3 +-
+ src/audio/audio.c     |  87 +++++++++++++---
+ tests/audio/capture.c | 235 ++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 311 insertions(+), 17 deletions(-)
+ create mode 100644 tests/audio/capture.c
+
+diff --git a/Makefile b/Makefile
+index beb91e8..9b59bdd 100644
+--- a/Makefile
++++ b/Makefile
+@@ -123,6 +123,9 @@ test: tests/run
+ 	$(HOSTCC) -O1 -g -Wall -Wextra -Werror -Isrc tests/storage/file.c \
+ 		src/common/file.c -Wl,--wrap=fsync -Wl,--wrap=rename -o .build/tests/storage
+ 	./.build/tests/storage
++	$(HOSTCC) -O1 -g -Wall -Wextra -Werror -pthread -D_GNU_SOURCE -Isrc tests/audio/capture.c \
++		-o .build/tests/audio
++	./.build/tests/audio
+ 
+ clean:
+ 	rm -f $(OBJS) $(OBJS:.o=.d) $(TARGET) tests/run
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 754f117..7ab1c6c 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -107,5 +107,6 @@ it:
+ 
+ `make test` builds `tests/` with the host's compiler: the protocol header,
+ the ground frame, the checksums, JSON, the packet ring, the settings, heat
+-protection's decisions and the G.726 encoder's framing.
++protection's decisions, the G.726 encoder's framing and the audio thread on a
++simulated driver.
+ Everything that needs the SDK or the radio is checked on the unit.
+diff --git a/src/audio/audio.c b/src/audio/audio.c
+index d35fb6b..54ec971 100644
+--- a/src/audio/audio.c
++++ b/src/audio/audio.c
+@@ -26,6 +26,7 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <pthread.h>
++#include <stdatomic.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -84,10 +85,46 @@ struct ai_release_frame {
+ _Static_assert(sizeof(struct aio_attr) == 0x28, "aio_attr");
+ _Static_assert(sizeof(struct audio_frame) == 0x30, "audio_frame");
+ _Static_assert(sizeof(struct ai_get_frame) == 0x78, "ai_get_frame");
++_Static_assert(sizeof(struct ai_release_frame) == 0x70, "ai_release_frame");
+ 
+-static volatile int want_on;
+-static pthread_t thread;
+-static int thread_running;
++#define STALL_MS 3000   // no frame for this long (one is 128 ms): start over
++
++// Time stamps are the samples counted, from the session's start. Samples the
++// driver dropped are not counted: its queue is 5 frames, 640 ms, and one packet
++// can wait as long for the radio. Every packet after would then be stamped
++// early, and the ground, which fills gaps by these stamps, would record the
++// sound ahead of the picture from there on. A frame that had to be waited for
++// has only just ended, so what the count is behind the clock then, more than at
++// the start (the driver's own delay), is what was dropped: the least of 4 such
++// frames, as a late wake-up looks the same once.
++struct pts_clock {
++    uint32_t t0_ms;          // sample 0
++    int32_t behind_ms;       // the least so far
++    int fresh;               // frames it is the least of
++    int32_t delay_ms;        // the first such least
++    int have_delay;
++};
++#define FRESH_WAIT_MS 20     // waited this long: the queue was empty
++#define FRESH_FRAMES  4
++#define DROPPED_MS    64     // half a frame: a drop is whole ones
++
++// A frame at now_ms, after wait_ms, that ends at sample `samples`.
++static void pts_frame(struct pts_clock *c, uint32_t now_ms, uint32_t wait_ms, uint64_t samples)
++{
++    if (wait_ms < FRESH_WAIT_MS) return;
++    int32_t behind = (int32_t)(now_ms - (c->t0_ms + (uint32_t)(samples / 8)));
++    if (!c->fresh || behind < c->behind_ms) c->behind_ms = behind;
++    if (++c->fresh < FRESH_FRAMES) return;
++    c->fresh = 0;
++    if (!c->have_delay) { c->delay_ms = c->behind_ms; c->have_delay = 1; return; }
++    const int32_t dropped = c->behind_ms - c->delay_ms;
++    if (dropped < DROPPED_MS) return;
++    c->t0_ms += (uint32_t)dropped;
++    printf("audio: %d ms of sound dropped, time stamps moved on\n", (int)dropped);
++}
++
++static atomic_int want_on;       // written under mtx
++static int thread_running;       // under mtx
+ static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+ 
+ static void *mmz_mmap(uint32_t phys, uint32_t size, uint32_t *map_len)
+@@ -158,15 +195,22 @@ static void audio_session(void)
+         int have = 0;
+         uint8_t seq = 0;
+         uint64_t pkts = 0, samples_sent = 0;
+-        uint32_t pts0_ms = mono_ms32();
++        struct pts_clock clk = { .t0_ms = mono_ms32() };
++        uint32_t wait_ms = clk.t0_ms;    // waiting for a frame since
+         while (want_on) {
+             struct ai_get_frame g;
+             memset(&g, 0, sizeof(g));
+             g.milli_sec = 200;
+             int r = ioctl(aifd, AI_GET_FRAME, &g);
+             if (r != 0) {
+-                if (r == (int)0xa0158016 || errno == ETIMEDOUT || errno == EAGAIN)
+-                    continue;
++                // The driver's own codes come back as they are and leave errno
++                // alone: it is only looked at for a -1. What a radio write left
++                // there would keep this trying a dead device without a pause.
++                if (r == (int)0xa0158016 || (r == -1 && (errno == ETIMEDOUT || errno == EAGAIN))) {
++                    if (mono_ms32() - wait_ms < STALL_MS) continue;
++                    printf("audio: no frame for %d ms, starting over\n", STALL_MS);
++                    break;
++                }
+                 printf("audio: get_frame -> %d errno=%d, stopping\n", r, errno);
+                 break;
+             }
+@@ -176,14 +220,15 @@ static void audio_session(void)
+                 f->phys_addr[0] + len <= pool_phys + pool_size && len <= 65536) {
+                 const int16_t *src = (const int16_t *)((uint8_t *)pool_virt +
+                                                        (f->phys_addr[0] - pool_phys));
+-                uint32_t nsamp = len / 2;
++                uint32_t nsamp = len / 2, now = mono_ms32();
++                pts_frame(&clk, now, now - wait_ms, samples_sent + (uint32_t)have + nsamp);
+                 for (uint32_t i = 0; i < nsamp; i++) {
+                     pcm[have++] = src[i];
+                     if (have == 512) {
+                         uint8_t pkt[8 + 192];
+                         pkt[0] = 6; pkt[1] = 0x10; pkt[2] = 3;
+                         pkt[3] = seq++ & 0x3f;
+-                        uint32_t pts_ms = pts0_ms + (uint32_t)(samples_sent / 8);
++                        uint32_t pts_ms = clk.t0_ms + (uint32_t)(samples_sent / 8);
+                         memcpy(pkt + 4, &pts_ms, 4);
+                         g726_encode_512(&enc, pcm, pkt + 8);
+                         ground_send(pkt, sizeof(pkt));
+@@ -199,6 +244,7 @@ static void audio_session(void)
+             memset(&rel, 0, sizeof(rel));
+             rel.frm = *f;
+             ioctl(aifd, AI_RELEASE_FRAME, &rel);
++            wait_ms = mono_ms32();
+         }
+         printf("audio: capture off (%llu packets)\n", (unsigned long long)pkts);
+     }
+@@ -223,14 +269,19 @@ out_close:
+ static void *audio_thread(void *arg)
+ {
+     (void)arg;
+-    while (want_on) {
++    for (;;) {
++        // Decided under the lock: an enable that comes while a session ends
++        // either is seen here or finds no thread and starts one.
++        pthread_mutex_lock(&mtx);
++        if (!want_on) {
++            thread_running = 0;
++            pthread_mutex_unlock(&mtx);
++            return NULL;
++        }
++        pthread_mutex_unlock(&mtx);
+         audio_session();
+         if (want_on) sleep(1);   // error path: retry while still wanted
+     }
+-    pthread_mutex_lock(&mtx);
+-    thread_running = 0;
+-    pthread_mutex_unlock(&mtx);
+-    return NULL;
+ }
+ 
+ void audio_set_enabled(int chn, int en)
+@@ -240,9 +291,13 @@ void audio_set_enabled(int chn, int en)
+     pthread_mutex_lock(&mtx);
+     want_on = en != 0;
+     if (want_on && !thread_running) {
+-        thread_running = 1;
+-        pthread_create(&thread, NULL, audio_thread, NULL);
+-        pthread_detach(thread);
++        pthread_t t;
++        if (pthread_create(&t, NULL, audio_thread, NULL)) {
++            puts("audio: no thread");   // the ground's next enable tries again
++        } else {
++            thread_running = 1;
++            pthread_detach(t);
++        }
+     }
+     pthread_mutex_unlock(&mtx);
+ }
+diff --git a/tests/audio/capture.c b/tests/audio/capture.c
+new file mode 100644
+index 0000000..780d2d6
+--- /dev/null
++++ b/tests/audio/capture.c
+@@ -0,0 +1,235 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// The audio thread (src/audio/audio.c) on a simulated AI driver and clock: the
++// packets, their time stamps when the radio holds the thread up, the devices
++// given back, and the enables and errors that could leave it dead. Only the
++// calls' order and results are simulated; the structs have the unit's 32-bit
++// layout in its own build alone, where audio.c asserts it.
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdarg.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "common/clock.h"
++
++static int f_open(const char *path, int flags);
++static int f_close(int fd);
++static int f_ioctl(int fd, unsigned long req, void *arg);
++static void *f_mmap(void *a, size_t len, int prot, int flags, int fd, off_t off);
++static int f_munmap(void *a, size_t len);
++static unsigned f_sleep(unsigned s);
++static uint32_t f_ms(void);
++static int f_lock(pthread_mutex_t *m);
++static int f_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg);
++
++#define _Static_assert(...) extern int unused_assert
++#define open f_open
++#define close f_close
++#define ioctl f_ioctl
++#define mmap f_mmap
++#define munmap f_munmap
++#define sleep f_sleep
++#define mono_ms32 f_ms
++#define pthread_mutex_lock f_lock
++#define pthread_create f_create
++#include "audio/audio.c"
++#undef pthread_mutex_lock
++#undef pthread_create
++#undef _Static_assert
++
++#define FAIL(...) do { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); puts(""); exit(1); } while (0)
++#define CHECK(c) do { if (!(c)) FAIL("%s", #c); } while (0)
++
++#define POOL_PHYS  0x44321080u
++#define POOL_SIZE  0x4000u
++#define FRAME_MS   128
++#define QUEUE      5
++
++enum { EV_NONE, EV_BAD_FRAME, EV_NO_FRAMES };
++
++static pthread_t main_thread;
++static uint8_t pool[POOL_SIZE + 0x2000];
++static uint32_t now_ms, start_ms;       // the audio thread's alone, while it runs
++static uint32_t next_frame, delay_ms;
++static int fds, maps, mmz_opens;
++static atomic_int sessions, lite_plus = 1;
++static int event, slow_at, slow_ms, stop_at, create_fails, late_enable;
++static int npkt;
++static struct { uint32_t pts, at; uint8_t seq; } pkt[256];
++
++static int f_open(const char *path, int flags)
++{
++    (void)flags;
++    if (!strcmp(path, "/dev/mmz_userdev")) { mmz_opens++; return 90; }   // kept open
++    fds++;
++    return 10;
++}
++static int f_close(int fd) { (void)fd; fds--; return 0; }
++static void *f_mmap(void *a, size_t len, int prot, int flags, int fd, off_t off)
++{
++    (void)a; (void)prot; (void)flags;
++    CHECK(fd == 90 && off == (off_t)(POOL_PHYS & ~0xfffu) && len == 0x5000);
++    maps++;
++    return pool;
++}
++static int f_munmap(void *a, size_t len) { CHECK(a == pool && len == 0x5000); maps--; return 0; }
++static unsigned f_sleep(unsigned s) { now_ms += s * 1000; return 0; }
++static uint32_t f_ms(void) { return now_ms; }
++
++// An enable from the ground just before the thread takes the lock to end.
++static int f_lock(pthread_mutex_t *m)
++{
++    if (late_enable && !want_on && !pthread_equal(pthread_self(), main_thread)) {
++        late_enable = 0;
++        stop_at = npkt + 4;
++        want_on = 1;            // what audio_set_enabled does with a thread running
++    }
++    return pthread_mutex_lock(m);
++}
++static int f_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg)
++{
++    if (create_fails) { create_fails--; return EAGAIN; }
++    return pthread_create(t, a, fn, arg);
++}
++
++static int f_ioctl(int fd, unsigned long req, void *arg)
++{
++    (void)fd;
++    if (req == AB_GET_POOL_INFO) {
++        ((uint32_t *)arg)[6] = POOL_SIZE;
++        ((uint32_t *)arg)[8] = POOL_PHYS;
++    } else if (req == AI_ENABLE_CHN) {
++        start_ms = now_ms + delay_ms;
++        next_frame = 0;
++        sessions++;
++    } else if (req == AI_DISABLE_CHN) {
++        if (event == EV_NO_FRAMES) event = EV_NONE;      // starting over helps
++    } else if (req == AI_GET_FRAME) {
++        struct ai_get_frame *g = arg;
++        if (event == EV_BAD_FRAME) {
++            event = EV_NONE;
++            errno = EAGAIN;                  // left by some other call
++            return (int)0xa0158005;
++        }
++        if (event == EV_NO_FRAMES) {
++            if (now_ms - start_ms > 60000) FAIL("60 s without a frame in one session");
++            now_ms += (uint32_t)g->milli_sec;
++            return (int)0xa0158016;
++        }
++        uint32_t ended = (int32_t)(now_ms - start_ms) < 0 ? 0 : (now_ms - start_ms) / FRAME_MS;
++        if (ended > next_frame + QUEUE) next_frame = ended - QUEUE;    // the rest dropped
++        if (ended <= next_frame) now_ms = start_ms + (next_frame + 1) * FRAME_MS;
++        next_frame++;
++        g->frm.phys_addr[0] = POOL_PHYS + (next_frame % QUEUE) * 2048;
++        g->frm.len = 2048;
++    }
++    return 0;
++}
++
++int model_lite_plus(void) { return lite_plus; }
++
++int ground_send(const uint8_t *p, int len)
++{
++    CHECK(len == 200 && p[0] == 6 && p[1] == 0x10 && p[2] == 3 && npkt < 256);
++    memcpy(&pkt[npkt].pts, p + 4, 4);
++    pkt[npkt].seq = p[3];
++    pkt[npkt].at = now_ms;
++    if (npkt == slow_at) now_ms += (uint32_t)slow_ms;
++    if (++npkt >= stop_at) want_on = 0;
++    return len;
++}
++
++static int running(void)
++{
++    pthread_mutex_lock(&mtx);
++    int r = thread_running;
++    pthread_mutex_unlock(&mtx);
++    return r;
++}
++
++// One recording of n packets, to the thread's end, with nothing left open.
++static void record(int n)
++{
++    npkt = 0;
++    stop_at = n;
++    sessions = 0;
++    audio_set_enabled(0, 1);
++    for (int i = 0; running(); i++) {
++        if (i > 10000) FAIL("the audio thread did not end (%d packets)", npkt);
++        usleep(1000);
++    }
++    CHECK(fds == 0 && maps == 0 && mmz_opens <= 1);
++}
++
++int main(void)
++{
++    main_thread = pthread_self();
++    slow_at = -1;
++    now_ms = 0xfffff000u;       // the 32-bit clock wraps on the way
++
++    // 64 ms a packet, stamped with its first sample; the sequence is 6 bits.
++    record(100);
++    CHECK(sessions == 1 && npkt == 100);
++    for (int i = 0; i < npkt; i++)
++        CHECK(pkt[i].pts == start_ms + (uint32_t)i * 64 && pkt[i].seq == (i & 0x3f));
++
++    // Held up for less than the queue: nothing dropped, no stamp moved.
++    slow_at = 20; slow_ms = 500;
++    record(100);
++    for (int i = 0; i < npkt; i++) CHECK(pkt[i].pts == start_ms + (uint32_t)i * 64);
++
++    // For longer: frames dropped, and the stamps are the capture's again.
++    // They only ever go forwards, by a packet or more.
++    slow_at = 20; slow_ms = 2000;
++    record(100);
++    for (int i = 1; i < npkt; i++) CHECK(pkt[i].pts - pkt[i - 1].pts >= 64);
++    CHECK(pkt[98].at - pkt[98].pts == FRAME_MS);
++    slow_at = -1;
++
++    // A driver that hands every frame over late is no drop.
++    delay_ms = 100;
++    record(100);
++    for (int i = 0; i < npkt; i++) CHECK(pkt[i].pts == start_ms - 100 + (uint32_t)i * 64);
++    delay_ms = 0;
++
++    // An enable as the thread is ending is not lost.
++    late_enable = 1;
++    record(4);
++    CHECK(sessions == 2 && npkt == 8);
++
++    // No thread: the ground's next enable starts one.
++    create_fails = 1;
++    record(4);
++    CHECK(npkt == 0);
++    record(4);
++    CHECK(npkt == 4);
++
++    // A driver error ends the session, whatever errno says; a new one works.
++    event = EV_BAD_FRAME;
++    record(4);
++    CHECK(sessions == 2 && npkt == 4);
++
++    // Nor does a capture that has silently stopped stay that way.
++    event = EV_NO_FRAMES;
++    record(4);
++    CHECK(sessions == 2 && npkt == 4);
++
++    // Many recordings: nothing left open (record checks).
++    for (int i = 0; i < 200; i++) record(2);
++
++    // The Lite has no microphone.
++    lite_plus = 0;
++    record(4);
++    CHECK(sessions == 0 && npkt == 0);
++    lite_plus = 1;
++
++    puts("audio capture: ok");
++    return 0;
++}

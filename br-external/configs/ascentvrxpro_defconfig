@@ -65,6 +65,18 @@ BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_FPVOS_PATH)/board/ascent-vrx-pro/po
 BR2_PACKAGE_ROCKCHIP_MPP=y
 BR2_PACKAGE_FPVOS_VENDOR_LIBS=y
 BR2_PACKAGE_KESTREL=y
+# alsa-lib, which kestrel selects to play the air unit's microphone over HDMI:
+# PCM output and format conversion only. "plug" brings plughw: and "default",
+# and the three after it what they convert with (channels, format, rate).
+BR2_PACKAGE_ALSA_LIB_PCM_PLUGINS="plug route linear rate"
+# BR2_PACKAGE_ALSA_LIB_ALOAD is not set
+# BR2_PACKAGE_ALSA_LIB_MIXER is not set
+# BR2_PACKAGE_ALSA_LIB_RAWMIDI is not set
+# BR2_PACKAGE_ALSA_LIB_HWDEP is not set
+# BR2_PACKAGE_ALSA_LIB_SEQ is not set
+# BR2_PACKAGE_ALSA_LIB_UCM is not set
+# BR2_PACKAGE_ALSA_LIB_OLD_SYMBOLS is not set
+# BR2_PACKAGE_ALSA_LIB_TOPOLOGY is not set
 # mtd-utils: only what S50factory needs to read stock's pairing list off the
 # NAND. Everything that can erase or write flash stays out of the image.
 BR2_PACKAGE_MTD=y

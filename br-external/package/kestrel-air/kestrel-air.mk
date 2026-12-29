@@ -8,6 +8,9 @@
 # new pin needs its tarball's hash in the .hash file beside this one.
 # KESTREL_AIR_OVERRIDE_SRCDIR=/path/to/kestrel-air builds a local checkout instead,
 # KESTREL_AIR_SITE another copy of the repository.
+# The *.patch files beside this one are applied on top: the Lite+'s
+# microphone, 0001 being gehee/kestrel-air#8. Once kestrel-air has them, move
+# the pin and delete them.
 KESTREL_AIR_SITE ?= https://github.com/gehee/kestrel-air.git
 KESTREL_AIR_SITE_METHOD = git
 KESTREL_AIR_VERSION ?= 248da6ef380c7a7e84b889d94908eb25a925d503

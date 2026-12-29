@@ -1,0 +1,728 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: devil120442-creator <devil120442@gmail.com>
+Date: Wed, 16 Dec 2026 11:22:47 +0800
+Subject: [PATCH] audio: Lite+ microphone capture, stock fmt 3 G.726LE send on
+ cmd 43
+
+Capture 8 kHz mono PCM through the kernel AI ioctls the stock air app
+uses (the shipped libss_mpi has no ss_mpi_ai_* symbols), encode it in
+software as G.726LE 24 kbit/s (3 bits/sample, LSB-first) and send
+stock's fmt 3 packets on ground port 2: 8-byte header, 192 bytes for
+512 samples (64 ms).
+
+Off by default: nothing is captured until the ground sends cmd 0x2b
+with enable set, as stock does while recording. The Lite (no
+microphone) and the AR9311 backend ignore the command. The Makefile's
+src/*/*.c wildcard picks up src/audio/audio.c for both backends, so
+no build change is needed; the encoder is integer-only and adds no
+float-ABI requirement to the unit's softfp binary.
+
+Verified on a Lite+ (2026-12-15): standalone AI capture, and end to
+end into a ground DVR recording with correct sound. Host tests pin
+the encoder framing and LSB-first packing.
+---
+ README.md             |  19 +++-
+ docs/architecture.md  |   7 +-
+ src/audio/audio.c     | 249 ++++++++++++++++++++++++++++++++++++++++++
+ src/audio/audio.h     |   9 ++
+ src/audio/g726_enc.h  | 226 ++++++++++++++++++++++++++++++++++++++
+ src/ground/commands.c |   3 +-
+ src/unit/model.c      |   5 +-
+ tests/check.h         |   1 +
+ tests/main.c          |   1 +
+ tests/test_audio.c    |  36 ++++++
+ 10 files changed, 550 insertions(+), 6 deletions(-)
+ create mode 100644 src/audio/audio.c
+ create mode 100644 src/audio/audio.h
+ create mode 100644 src/audio/g726_enc.h
+ create mode 100644 tests/test_audio.c
+
+diff --git a/README.md b/README.md
+index 79c5606..74f61f6 100644
+--- a/README.md
++++ b/README.md
+@@ -54,9 +54,13 @@ build at an ARM musl toolchain:
+ ```bash
+ make CROSS_COMPILE=<toolchain prefix> ARLIBRE=<ar_libre checkout>
+ ```
++The toolchain must be softfp (`-mfloat-abi=softfp`, interpreter
++`/lib/ld-musl-arm.so.1`), as the stock binary is: a hard-float build
++(`/lib/ld-musl-armhf.so.1`) has no loader on the unit and does not exec
++at all.
+ `make test` builds and runs the host-side tests (`tests/`) with the host's
+ compiler: the protocol header, the ground messages' framing, the checksums,
+-JSON and the packet ring. They need neither the toolchain nor ar_libre.
++JSON, the packet ring and the G.726 encoder's framing. They need neither the toolchain nor ar_libre.
+ 
+ `ARLIBRE` is an ar_libre checkout whose library is built first:
+ `make -C $ARLIBRE/lib CROSS_COMPILE=<toolchain prefix>`.
+@@ -104,6 +108,7 @@ src/radio/               the AR8030: ar_libre client, link setup, events, bandwi
+ src/ground/              messages with the ground: framing, commands, periodic reports
+ src/unit/                the board (Lite or Lite+, key, LEDs, debug commands) and the flight controller link
+ src/imu/                 the IMU and its SEI messages
++src/audio/               Lite+ microphone audio: capture, G.726LE encode, fmt 3 packets
+ src/common/              clocks, checksums, JSON
+ src/sdk/cv610.h          the MPI interface kestrel-air uses
+ stubs/                   the libraries' functions, for the stub libraries it links against
+@@ -198,6 +203,18 @@ It is off by default: stock grounds were never tried with it.
+ `KA_DUMP=/tmp/s.h265 kestrel-air --imu ...` keeps the first 8 MiB sent (`KA_DUMP_KB`)
+ as an Annex-B stream, the IMU SEI included.
+ 
++## Audio (Lite+)
++The Lite+ camera head has a microphone where the Lite has its IMU. On the
++ground's cmd 0x2b (stock's audio-send enable, sent while recording with
++the ground's audio switch on) kestrel-air captures 8 kHz mono PCM,
++encodes it in software as G.726LE 24 kbit/s (3 bits/sample, LSB-first)
++and sends stock's fmt 3 packets on radio port 2: an 8-byte header
++(type 6, fmt 3, sequence, pts_ms) and 192 bytes for 512 samples (64 ms).
++It is off by default and nothing is captured until the ground enables
++it; the Lite and the AR9311 backend ignore the command. A ground needs
++the matching receive/decode side to record it; without one the packets
++are simply not used.
++
+ ## License
+ GPL-3.0 ([LICENSE](LICENSE)), with an additional permission to combine
+ kestrel-air with the Hi3516CV610 SDK's libraries
+diff --git a/docs/architecture.md b/docs/architecture.md
+index a32117e..754f117 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -16,6 +16,7 @@ from the stock app; what is ours is said where it is done.
+ | `src/radio/` | ar_libre's client (`client.c`); the radio set up and run as stock does: requests, events, timers, link state (`radio.c`), channels, pairing, bandwidth, transmit power and standby, the chip's ADC | video, ground, board |
+ | `src/ground/` | Messages with the ground on radio port 2: the frame (`frame.c`, no I/O), the ground's commands, the air's reports | radio, camera, video, app |
+ | `src/unit/` | The board: Lite, Lite+ or GT Pro 4W (`model.c`), pairing key, LEDs, debug commands (`board.c`); the flight controller over MSP (`fc.c`) | radio, ground |
++| `src/audio/` | Lite+ microphone capture (kernel AI ioctls, as stock), software G.726LE 24 kbit/s encode, stock fmt 3 packets; off until the ground's cmd 0x2b, no-op on the Lite and AR9311 | ground, unit |
+ | `src/imu/` | The ICM-40609-D, sampled at 1 kHz, its samples carried as SEI after each picture | video |
+ | `src/common/` | Clocks, CRC-32C and CRC-8, a small JSON tree | everything |
+ 
+@@ -31,6 +32,7 @@ sensor -> VI -> ISP -> VPSS -> encoder --(slices)--> read thread --> ring --> se
+                                     |                                               |
+ ground --> radio port 2 --> ground rx thread --> commands --> camera / video / radio settings
+ air reports <-- tick thread (version, settings, telemetry, channels) <-- radio, image, board
++microphone (Lite+) --> audio capture/encode thread --> fmt 3 packets --> ground port 2 (only on cmd 0x2b)
+ ```
+ 
+ ## Threads
+@@ -55,6 +57,7 @@ air reports <-- tick thread (version, settings, telemetry, channels) <-- radio,
+ | apply | `ground/commands.c` | One per INIT_CFG that changes something: apply it off the rx thread |
+ | key, LED, debug | `unit/board.c` | The pairing key, the LED state machine (100 ms), debug commands on UDP 4486 |
+ | fc rx, fc poll, fc forward | `unit/fc.c` | MSP from the flight controller, polling it every 20 ms, forwarding responses to the ground |
++| audio | `audio/audio.c` | Started by cmd 0x2b on the Lite+: capture, encode and send fmt 3 packets until disabled |
+ | IMU | `imu/imu.c` | The IMU's FIFO at 1 kHz |
+ 
+ What several threads read and write is either in `app/state.h` (C11 atomics)
+@@ -103,6 +106,6 @@ it:
+ ## Tests
+ 
+ `make test` builds `tests/` with the host's compiler: the protocol header,
+-the ground frame, the checksums, JSON, the packet ring, the settings and heat
+-protection's decisions.
++the ground frame, the checksums, JSON, the packet ring, the settings, heat
++protection's decisions and the G.726 encoder's framing.
+ Everything that needs the SDK or the radio is checked on the unit.
+diff --git a/src/audio/audio.c b/src/audio/audio.c
+new file mode 100644
+index 0000000..d35fb6b
+--- /dev/null
++++ b/src/audio/audio.c
+@@ -0,0 +1,249 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Lite+ microphone audio: AI PCM capture -> software G.726LE 24 kbit/s
++// encode -> stock fmt 3 packets on ground port 2 (com-msg type 6):
++//   [0]=6 [1]=0x10 [2]=3 [3]=seq&0x3f [4..7]=pts_ms LE [8..199]=192 B
++// 512 samples (64 ms) per packet, ~15.6 packets/s. This is what the stock
++// Lite+ sends on the wire (1090/1090 packets fmt 3 in a stock capture);
++// fmt 2 (AAC) exists in stock code but was never observed on the wire, so
++// it is not sent here. Gated by ground cmd 0x2b, default off (audio.h).
++//
++// The shipped libss_mpi.so has no ss_mpi_ai_* symbols, so capture talks to
++// the kernel directly: the ioctl numbers, struct layouts and call order
++// below (including the aio_attr and acodec values, and the two read-and-
++// discard calls SYS_GET_KERNEL_CFG / AI_GET_POOL_USER_CNT) mirror the stock
++// air app ar_ldyhs_sky, reverse-engineered from it and verified on a Lite+
++// (standalone capture 2026-12-15: intelligible 8 kHz PCM; then end to end
++// into a ground DVR recording). No new driver work: the stock loader has
++// already insmod'ed ot_aio/ai/ao/aenc/adec/acodec before kestrel-air
++// starts, so /dev/ai, /dev/acodec, /dev/ab and /dev/sys exist at boot.
++// The encoder is integer-only (g726_enc.h), so it adds no float-ABI need;
++// the unit's binary must stay softfp (see README, How to Build).
++#include "audio/audio.h"
++#include "ground/ground.h"
++#include "unit/model.h"
++#include "common/clock.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#ifdef KA_PLATFORM_AR9311
++void audio_set_enabled(int chn, int en) { (void)chn; (void)en; }
++#else
++#include "audio/g726_enc.h"
++
++#define SYS_AUDIO_INIT     0x5924u
++#define SYS_AUDIO_EXIT     0x5925u
++#define SYS_GET_KERNEL_CFG 0x8008590eu
++#define AB_INIT_POOL       0x7307u
++#define AB_EXIT_POOL       0x7308u
++#define AB_GET_POOL_INFO   0xc0287309u
++#define AI_BIND_CHN        0x40045a00u
++#define AI_SET_DEV_ATTR    0x40285a01u
++#define AI_ENABLE_DEV      0x5a03u
++#define AI_DISABLE_DEV     0x5a04u
++#define AI_GET_POOL_ID     0x80045a05u
++#define AI_GET_POOL_USER_CNT 0x80045a24u
++#define AI_ENABLE_CHN      0x5a0cu
++#define AI_DISABLE_CHN     0x5a0du
++#define AI_GET_FRAME       0xc0785a08u
++#define AI_RELEASE_FRAME   0x40705a09u
++#define ACODEC_RESET       0x4100u
++#define ACODEC_SET_FS      0xc0044101u
++#define ACODEC_SET_MIXER   0xc0044102u
++#define ACODEC_SET_IN_VOL  0xc0044103u
++
++struct aio_attr {
++    uint32_t sample_rate, bit_width, work_mode, sound_mode, expand_flag;
++    uint32_t frame_num, point_num_per_frame, chn_cnt, clk_sel, i2s_type;
++};
++struct audio_frame {
++    uint32_t bit_width, sound_mode;
++    void *virt_addr[2];
++    uint32_t phys_addr[2];
++    uint64_t pts;
++    uint32_t seq, len, pool_id[2];
++};
++struct ai_get_frame {
++    struct audio_frame frm;
++    uint8_t aec[0x40];
++    int32_t milli_sec;
++    uint32_t pad;
++};
++struct ai_release_frame {
++    struct audio_frame frm;
++    uint8_t aec[0x40];
++};
++_Static_assert(sizeof(struct aio_attr) == 0x28, "aio_attr");
++_Static_assert(sizeof(struct audio_frame) == 0x30, "audio_frame");
++_Static_assert(sizeof(struct ai_get_frame) == 0x78, "ai_get_frame");
++
++static volatile int want_on;
++static pthread_t thread;
++static int thread_running;
++static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
++
++static void *mmz_mmap(uint32_t phys, uint32_t size, uint32_t *map_len)
++{
++    static int fd = -1;
++    if (fd < 0) fd = open("/dev/mmz_userdev", 0x101002);
++    if (fd < 0) return NULL;
++    uint32_t off = phys & 0xfff, len = (size + off + 0xfff) & ~0xfffu;
++    void *base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, phys & ~0xfffu);
++    if (base == MAP_FAILED) return NULL;
++    *map_len = len;
++    return (uint8_t *)base + off;
++}
++
++// One enable session: init AI like stock, capture/encode/send until
++// disabled, then tear down in stock order. Returns on disable or error.
++static void audio_session(void)
++{
++    int sysfd = open("/dev/sys", O_RDWR);
++    int abfd = open("/dev/ab", O_RDWR);
++    int aifd = open("/dev/ai", O_RDWR);
++    if (sysfd < 0 || abfd < 0 || aifd < 0) {
++        printf("audio: open sys/ab/ai failed errno=%d\n", errno);
++        goto out_close;
++    }
++    ioctl(abfd, AB_INIT_POOL, NULL);
++    ioctl(sysfd, SYS_AUDIO_INIT, NULL);
++    uint32_t kcfg[2] = {0, 0};
++    ioctl(sysfd, SYS_GET_KERNEL_CFG, kcfg);
++    int gchn = 0;
++    ioctl(aifd, AI_BIND_CHN, &gchn);
++    struct aio_attr attr = {8000, 1, 0, 0, 0, 5, 1024, 1, 1, 0};
++    if (ioctl(aifd, AI_SET_DEV_ATTR, &attr)) {
++        printf("audio: set_dev_attr failed errno=%d\n", errno);
++        goto out_exit;
++    }
++    ioctl(aifd, AI_ENABLE_DEV, NULL);
++    int pool_id = -1;
++    ioctl(aifd, AI_GET_POOL_ID, &pool_id);
++    uint32_t pinfo[10] = {0};
++    pinfo[0] = (uint32_t)pool_id;
++    ioctl(abfd, AB_GET_POOL_INFO, pinfo);
++    uint32_t pool_size = pinfo[6], pool_phys = pinfo[8], map_len = 0;
++    void *pool_virt = mmz_mmap(pool_phys, pool_size, &map_len);
++    if (!pool_virt) {
++        printf("audio: pool mmap failed phys=0x%x size=%u\n", pool_phys, pool_size);
++        goto out_disable;
++    }
++    int acfd = open("/dev/acodec", O_RDWR);
++    if (acfd >= 0) {
++        int v;
++        ioctl(acfd, ACODEC_RESET, NULL);
++        v = 1;  ioctl(acfd, ACODEC_SET_FS, &v);
++        v = 2;  ioctl(acfd, ACODEC_SET_MIXER, &v);
++        v = 30; ioctl(acfd, ACODEC_SET_IN_VOL, &v);
++        close(acfd);
++    }
++    // Stock init disables AI, the enable path re-enables + enable_chn.
++    ioctl(aifd, AI_DISABLE_DEV, NULL);
++    ioctl(aifd, AI_ENABLE_DEV, NULL);
++    ioctl(aifd, AI_ENABLE_CHN, NULL);
++    printf("audio: capture on (pool phys=0x%x size=%u)\n", pool_phys, pool_size);
++
++    {
++        g726_enc_t enc;
++        g726_enc_reset(&enc);
++        int16_t pcm[512];
++        int have = 0;
++        uint8_t seq = 0;
++        uint64_t pkts = 0, samples_sent = 0;
++        uint32_t pts0_ms = mono_ms32();
++        while (want_on) {
++            struct ai_get_frame g;
++            memset(&g, 0, sizeof(g));
++            g.milli_sec = 200;
++            int r = ioctl(aifd, AI_GET_FRAME, &g);
++            if (r != 0) {
++                if (r == (int)0xa0158016 || errno == ETIMEDOUT || errno == EAGAIN)
++                    continue;
++                printf("audio: get_frame -> %d errno=%d, stopping\n", r, errno);
++                break;
++            }
++            struct audio_frame *f = &g.frm;
++            uint32_t len = f->len;
++            if (f->phys_addr[0] >= pool_phys &&
++                f->phys_addr[0] + len <= pool_phys + pool_size && len <= 65536) {
++                const int16_t *src = (const int16_t *)((uint8_t *)pool_virt +
++                                                       (f->phys_addr[0] - pool_phys));
++                uint32_t nsamp = len / 2;
++                for (uint32_t i = 0; i < nsamp; i++) {
++                    pcm[have++] = src[i];
++                    if (have == 512) {
++                        uint8_t pkt[8 + 192];
++                        pkt[0] = 6; pkt[1] = 0x10; pkt[2] = 3;
++                        pkt[3] = seq++ & 0x3f;
++                        uint32_t pts_ms = pts0_ms + (uint32_t)(samples_sent / 8);
++                        memcpy(pkt + 4, &pts_ms, 4);
++                        g726_encode_512(&enc, pcm, pkt + 8);
++                        ground_send(pkt, sizeof(pkt));
++                        samples_sent += 512;
++                        if (++pkts == 1 || pkts % 200 == 0)
++                            printf("audio: sent %llu fmt3 packets\n",
++                                   (unsigned long long)pkts);
++                        have = 0;
++                    }
++                }
++            }
++            struct ai_release_frame rel;
++            memset(&rel, 0, sizeof(rel));
++            rel.frm = *f;
++            ioctl(aifd, AI_RELEASE_FRAME, &rel);
++        }
++        printf("audio: capture off (%llu packets)\n", (unsigned long long)pkts);
++    }
++
++    ioctl(aifd, AI_DISABLE_CHN, NULL);
++    uint32_t user_cnt = 0;
++    ioctl(aifd, AI_GET_POOL_USER_CNT, &user_cnt);
++    ioctl(aifd, AI_DISABLE_DEV, NULL);
++    munmap((uint8_t *)pool_virt - (pool_phys & 0xfff), map_len);
++    goto out_exit;
++out_disable:
++    ioctl(aifd, AI_DISABLE_DEV, NULL);
++out_exit:
++    ioctl(abfd, AB_EXIT_POOL, NULL);
++    ioctl(sysfd, SYS_AUDIO_EXIT, NULL);
++out_close:
++    if (aifd >= 0) close(aifd);
++    if (abfd >= 0) close(abfd);
++    if (sysfd >= 0) close(sysfd);
++}
++
++static void *audio_thread(void *arg)
++{
++    (void)arg;
++    while (want_on) {
++        audio_session();
++        if (want_on) sleep(1);   // error path: retry while still wanted
++    }
++    pthread_mutex_lock(&mtx);
++    thread_running = 0;
++    pthread_mutex_unlock(&mtx);
++    return NULL;
++}
++
++void audio_set_enabled(int chn, int en)
++{
++    printf("ground: audio chn %d on %d\n", chn, en);
++    if (!model_lite_plus()) return;   // Lite has an IMU, no microphone
++    pthread_mutex_lock(&mtx);
++    want_on = en != 0;
++    if (want_on && !thread_running) {
++        thread_running = 1;
++        pthread_create(&thread, NULL, audio_thread, NULL);
++        pthread_detach(thread);
++    }
++    pthread_mutex_unlock(&mtx);
++}
++#endif
+diff --git a/src/audio/audio.h b/src/audio/audio.h
+new file mode 100644
+index 0000000..068d682
+--- /dev/null
++++ b/src/audio/audio.h
+@@ -0,0 +1,9 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Lite+ microphone audio to the ground (stock fmt 3, G.726LE 24 kbit/s).
++#pragma once
++// Ground cmd 0x2b (stock SG_MSG_ID_SET_AUDIO_SEND_EN): chn/en. Default off:
++// nothing is captured or sent until the ground enables it, as stock does
++// while recording with its audio switch on. Starts/stops the capture+send
++// thread (audio.c). No-op on units without a microphone: the Lite (it has
++// the camera IMU instead) and the AR9311 backend.
++void audio_set_enabled(int chn, int en);
+diff --git a/src/audio/g726_enc.h b/src/audio/g726_enc.h
+new file mode 100644
+index 0000000..fe1112f
+--- /dev/null
++++ b/src/audio/g726_enc.h
+@@ -0,0 +1,226 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// G.726 24 kbit/s encoder (3 bits/sample, 8 kHz mono), LSB-first packing
++// (the AV_CODEC_ID_ADPCM_G726LE convention; MSB-first packing is the other
++// G.726 variant and decodes as noise against stock). This is stock's
++// fmt 3 audio: the stock ground inits its decoder at 8000 Hz / 24000 bit/s.
++// State update mirrors that decoder exactly (ITU-T G.726 4.2); encoding
++// picks the code whose reconstructed difference is closest to
++// (pcm14 - signal estimate), then advances the shared state via the
++// decoder update, so encoder/decoder states track. Reset per session
++// (g726_enc_reset). Integer arithmetic only, no floating point, so it is
++// safe in the unit's softfp binary. Host-checked: encode -> stock-format
++// decode of a test signal at 31.4 dB SNR; tests/test_audio.c pins the
++// packing and the 512-sample -> 192-byte framing.
++#pragma once
++#include <stdint.h>
++#include <stddef.h>
++typedef struct { uint32_t yu_,yl_,dms_,dml_,ap_,a1_,a2_,b_[6],pk1_,pk2_,dq_[6],sr1_,sr2_,td_; } g726_enc_t;
++static inline void g726_enc_reset(g726_enc_t*s){ s->yu_=544;s->yl_=34816;s->dms_=s->dml_=s->ap_=0;s->a1_=s->a2_=0;
++ for(int i=0;i<6;i++){s->b_[i]=0;s->dq_[i]=32;} s->pk1_=s->pk2_=0;s->sr1_=s->sr2_=32;s->td_=0; }
++static uint32_t exp_of(uint32_t mag) {          // the Recommendation's EXP:
++    uint32_t e = mag ? 1 : 0;                   // 14 for 8192..16383, 1 for 1,
++    while (mag >>= 1) e++;                      // 0 for 0 (floor(log2)+1)
++    return e;
++}
++// FLOAT: signed magnitude (sign, mag) -> 11-bit float (sign, 4e, 6m).
++static uint32_t float11(uint32_t sign, uint32_t mag) {
++    const uint32_t exp = exp_of(mag);
++    const uint32_t mant = mag == 0 ? (1u << 5) : ((mag << 6) >> exp) & 63u;
++    return (sign << 10) + (exp << 6) + mant;
++}
++// FMULT: predictor coefficient (16-bit TC, Q14) times a float11 sample.
++static uint32_t fmult(uint32_t an, uint32_t srn) {
++    const uint32_t ans = an >> 15;
++    const uint32_t anmag = ans == 0 ? (an >> 2) : ((16384u - (an >> 2)) & 8191u);
++    const uint32_t anexp = exp_of(anmag);
++    const uint32_t anmant = anmag == 0 ? (1u << 5) : ((anmag << 6) >> anexp) & 63u;
++    const uint32_t srns = srn >> 10, srnexp = (srn >> 6) & 15u, srnmant = srn & 63u;
++    const uint32_t ws = srns ^ ans;
++    const uint32_t wexp = srnexp + anexp;
++    const uint32_t wmant = ((srnmant * anmant) + 48) >> 4;
++    const uint32_t wmag = wexp <= 26 ? ((wmant << 7) >> (26 - wexp))
++                                     : (((wmant << 7) << (wexp - 26)) & 32767u);
++    return ws == 0 ? wmag : ((65536u - wmag) & 65535u);
++}
++
++static int16_t g726_step(g726_enc_t*s, unsigned code, int32_t*se_out, int32_t*y_out) {
++    
++    const uint32_t i = code & 7u;
++    if (se_out) *se_out = 0;
++    if (y_out) *y_out = 0;
++    // Adaptation speed limit (LIMA) and scale factor mix (MIX).
++    const uint32_t al = s->ap_ >= 256 ? 64u : (s->ap_ >> 2);
++    uint32_t y;
++    {
++        const uint32_t dif = (s->yu_ + 16384u - (s->yl_ >> 6)) & 16383u;
++        const uint32_t difs = dif >> 13;
++        const uint32_t difm = difs == 0 ? dif : ((16384u - dif) & 8191u);
++        const uint32_t prodm = (difm * al) >> 6;
++        const uint32_t prod = difs == 0 ? prodm : ((16384u - prodm) & 16383u);
++        y = ((s->yl_ >> 6) + prod) & 8191u;
++    }
++    // Signal estimate (ACCUM): sixth-order part SEZ, whole SE.
++    const uint32_t wa1 = fmult(s->a1_, s->sr1_);
++    const uint32_t wa2 = fmult(s->a2_, s->sr2_);
++    uint32_t sezi = 0;
++    for (int n = 0; n < 6; n++) sezi = (sezi + fmult(s->b_[n], s->dq_[n])) & 65535u;
++    const uint32_t sei = (((sezi + wa2) & 65535u) + wa1) & 65535u;
++    const int32_t sez = (int32_t)(int16_t)sezi >> 1;
++    const int32_t se = (int32_t)(int16_t)sei >> 1;
++    if (se_out) *se_out = se;
++    if (y_out) *y_out = (int32_t)y;
++    // Inverse adaptive quantizer (RECONST + ADDA + ANTILOG), 24 kbit/s.
++    static const uint16_t kDqln[8] = {2048, 135, 273, 373, 373, 273, 135, 2048};
++    const uint32_t dqs = i >> 2;
++    const uint32_t dql = (kDqln[i] + (y >> 2)) & 4095u;
++    uint32_t dqmag = 0;
++    if ((dql >> 11) == 0) {
++        const uint32_t dex = (dql >> 7) & 15u, dmn = dql & 127u;
++        dqmag = (((128u + dmn) << 7) >> (14 - dex));
++    }
++    const int32_t dq = dqs ? -(int32_t)dqmag : (int32_t)dqmag;
++    // Reconstructed signal (ADDB) and its sign against SEZ (ADDC).
++    const uint32_t sr = (uint32_t)(dq + se) & 65535u;
++    const uint32_t dqsez = (uint32_t)(dq + sez) & 65535u;
++    const uint32_t pk0 = dqsez >> 15;
++    const uint32_t sigpk = dqsez == 0 ? 1u : 0u;
++    // Second-order predictor update (UPA1, UPA2, LIMC, LIMD).
++    uint32_t a1t, a2t;
++    {
++        const uint32_t pks = pk0 ^ s->pk1_;
++        const uint32_t uga1 = sigpk ? 0u : (pks == 0 ? 192u : 65344u);
++        const uint32_t a1s = s->a1_ >> 15;
++        const uint32_t ula1 = a1s == 0 ? ((65536u - (s->a1_ >> 8)) & 65535u)
++                                       : ((65536u - ((s->a1_ >> 8) + 65280u)) & 65535u);
++        a1t = (s->a1_ + ((uga1 + ula1) & 65535u)) & 65535u;
++    }
++    {
++        const uint32_t pks1 = pk0 ^ s->pk1_, pks2 = pk0 ^ s->pk2_;
++        const uint32_t uga2a = pks2 == 0 ? 16384u : 114688u;
++        uint32_t fa1;
++        if ((s->a1_ >> 15) == 0) fa1 = (s->a1_ <= 8191 ? s->a1_ : 8191u) << 2;
++        else fa1 = s->a1_ >= 57345 ? ((s->a1_ << 2) & 131071u) : (24577u << 2);
++        const uint32_t fa = pks1 == 1 ? fa1 : ((131072u - fa1) & 131071u);
++        const uint32_t uga2b = (uga2a + fa) & 131071u;
++        const uint32_t uga2s = uga2b >> 16;
++        const uint32_t uga2 = sigpk ? 0u
++                                    : (uga2s == 0 ? (uga2b >> 7) : ((uga2b >> 7) + 64512u));
++        const uint32_t a2s = s->a2_ >> 15;
++        const uint32_t ula2 = a2s == 0 ? ((65536u - (s->a2_ >> 7)) & 65535u)
++                                       : ((65536u - ((s->a2_ >> 7) + 65024u)) & 65535u);
++        a2t = (s->a2_ + ((uga2 + ula2) & 65535u)) & 65535u;
++    }
++    uint32_t a2p, a1p;
++    if (a2t >= 32768u && a2t <= 53248u) a2p = 53248u;        // LIMC: -0.75
++    else if (a2t >= 12288u && a2t <= 32767u) a2p = 12288u;   //       +0.75
++    else a2p = a2t;
++    {
++        const uint32_t a1ul = (15360u + 65536u - a2p) & 65535u;
++        const uint32_t a1ll = (a2p + 65536u - 15360u) & 65535u;
++        if (a1t >= 32768u && a1t <= a1ll) a1p = a1ll;        // LIMD
++        else if (a1ul <= a1t && a1t <= 32767u) a1p = a1ul;
++        else a1p = a1t;
++    }
++    // Sixth-order predictor update (XOR + UPB, leak 1/256 below 40k).
++    uint32_t bp[6];
++    for (int n = 0; n < 6; n++) {
++        const uint32_t un = dqs ^ (s->dq_[n] >> 10);
++        const uint32_t ugb = dqmag == 0 ? 0u : (un == 0 ? 128u : 65408u);
++        const uint32_t bns = s->b_[n] >> 15;
++        const uint32_t ulb = bns == 0 ? ((65536u - (s->b_[n] >> 8)) & 65535u)
++                                      : ((65536u - ((s->b_[n] >> 8) + 65280u)) & 65535u);
++        bp[n] = (s->b_[n] + ((ugb + ulb) & 65535u)) & 65535u;
++    }
++    // Tone and transition detector (TONE, TRANS).
++    const uint32_t tdp = (a2p >= 32768u && a2p < 53760u) ? 1u : 0u;
++    uint32_t tr;
++    {
++        const uint32_t ylint = s->yl_ >> 15, ylfrac = (s->yl_ >> 10) & 31u;
++        const uint32_t thr1 = (32u + ylfrac) << ylint;
++        const uint32_t thr2 = ylint > 8 ? (31u << 9) : thr1;   // 15-bit SM DQ
++        const uint32_t dqthr = (thr2 + (thr2 >> 1)) >> 1;
++        tr = (dqmag > dqthr && s->td_ == 1) ? 1u : 0u;
++    }
++    // Adaptation speed control (FUNCTF, FILTA, FILTB, SUBTC, FILTC).
++    static const uint8_t kFi[8] = {0, 1, 2, 7, 7, 2, 1, 0};
++    const uint32_t fi = kFi[i];
++    uint32_t dmsp, dmlp, app;
++    {
++        const uint32_t dif = ((fi << 9) + 8192u - s->dms_) & 8191u;
++        const uint32_t difsx = (dif >> 12) == 0 ? (dif >> 5) : ((dif >> 5) + 3840u);
++        dmsp = (difsx + s->dms_) & 4095u;
++    }
++    {
++        const uint32_t dif = ((fi << 11) + 32768u - s->dml_) & 32767u;
++        const uint32_t difsx = (dif >> 14) == 0 ? (dif >> 7) : ((dif >> 7) + 16128u);
++        dmlp = (difsx + s->dml_) & 16383u;
++    }
++    {
++        const uint32_t dif = ((dmsp << 2) + 32768u - dmlp) & 32767u;
++        const uint32_t difm = (dif >> 14) == 0 ? dif : ((32768u - dif) & 16383u);
++        const uint32_t ax = (y >= 1536u && difm < (dmlp >> 3) && tdp == 0) ? 0u : 1u;
++        const uint32_t fdif = ((ax << 9) + 2048u - s->ap_) & 2047u;
++        const uint32_t difsx = (fdif >> 10) == 0 ? (fdif >> 4) : ((fdif >> 4) + 896u);
++        app = (difsx + s->ap_) & 1023u;
++    }
++    // Quantizer scale factor adaptation (FUNCTW, FILTD, LIMB, FILTE).
++    static const int16_t kWi[8] = {-4, 30, 137, 582, 582, 137, 30, -4};
++    const uint32_t wi = (uint32_t)(kWi[i] & 4095);
++    uint32_t yup, ylp;
++    {
++        const uint32_t dif = ((wi << 5) + 131072u - y) & 131071u;
++        const uint32_t difsx = (dif >> 16) == 0 ? (dif >> 5) : ((dif >> 5) + 4096u);
++        const uint32_t yut = (y + difsx) & 8191u;
++        const uint32_t geul = ((yut + 11264u) & 16383u) >> 13;
++        const uint32_t gell = ((yut + 15840u) & 16383u) >> 13;
++        yup = gell == 1 ? 544u : (geul == 0 ? 5120u : yut);   // LIMB 1.06..10.00
++    }
++    {
++        const uint32_t dif = (yup + ((1048576u - s->yl_) >> 6)) & 16383u;
++        const uint32_t difsx = (dif >> 13) == 0 ? dif : (dif + 507904u);
++        ylp = (s->yl_ + difsx) & 524287u;
++    }
++    // Delays, with the transition trigger (TRIGB / TRIGA) applied.
++    s->yu_ = yup;
++    s->yl_ = ylp;
++    s->dms_ = dmsp;
++    s->dml_ = dmlp;
++    s->ap_ = tr ? 256u : app;
++    s->a1_ = tr ? 0u : a1p;
++    s->a2_ = tr ? 0u : a2p;
++    for (int n = 0; n < 6; n++) s->b_[n] = tr ? 0u : bp[n];
++    s->td_ = tr ? 0u : tdp;
++    s->pk2_ = s->pk1_;
++    s->pk1_ = pk0;
++    for (int n = 5; n > 0; n--) s->dq_[n] = s->dq_[n - 1];
++    s->dq_[0] = float11(dqs, dqmag);                              // FLOATA
++    s->sr2_ = s->sr1_;
++    {
++        const uint32_t srs = sr >> 15;
++        const uint32_t mag = srs == 0 ? sr : ((65536u - sr) & 32767u);
++        s->sr1_ = float11(srs, mag);                              // FLOATB
++    }
++    int32_t pcm = (int32_t)(int16_t)sr << 2;
++    if (pcm > 32767) pcm = 32767;
++    if (pcm < -32768) pcm = -32768;
++    return (int16_t)pcm;
++
++}
++static unsigned g726_encode_sample(g726_enc_t*s, int16_t pcm) {
++    // Peek se/y without advancing: run step on a copy with code 0.
++    g726_enc_t tmp=*s; int32_t se=0,y=0; g726_step(&tmp,0,&se,&y);
++    static const uint16_t kDqln[8]={2048,135,273,373,373,273,135,2048};
++    int32_t d=((int32_t)pcm>>2)-se; unsigned best=0; int32_t besterr=1<<30;
++    for(unsigned i=0;i<8;i++){ uint32_t dql=(kDqln[i]+((uint32_t)y>>2))&4095u; uint32_t mag=0;
++        if((dql>>11)==0){uint32_t dex=(dql>>7)&15u,dmn=dql&127u; mag=(((128u+dmn)<<7)>>(14-dex));}
++        int32_t dq=(i>>2)?-(int32_t)mag:(int32_t)mag; int32_t err=d-dq; if(err<0)err=-err;
++        if(err<besterr){besterr=err;best=i;} }
++    g726_step(s,best,NULL,NULL); return best;
++}
++// 512 samples -> 192 bytes LSB-first. Returns bytes written.
++static size_t g726_encode_512(g726_enc_t*s,const int16_t*pcm,uint8_t*out){
++    unsigned acc=0; int bits=0; size_t n=0;
++    for(int i=0;i<512;i++){ acc|=g726_encode_sample(s,pcm[i])<<bits; bits+=3;
++        while(bits>=8){ out[n++]=(uint8_t)acc; acc>>=8; bits-=8; } }
++    return n;
++}
+diff --git a/src/ground/commands.c b/src/ground/commands.c
+index d255806..730bfc7 100644
+--- a/src/ground/commands.c
++++ b/src/ground/commands.c
+@@ -18,6 +18,7 @@
+ #include "app/config.h"
+ #include "app/state.h"
+ #include "ground/ground.h"
++#include "audio/audio.h"
+ #include "camera/camlock.h"
+ #include "camera/image.h"
+ #include "camera/pipeline.h"
+@@ -325,7 +326,7 @@ void dispatch(const uint8_t *p, int len) {
+         }
+         break;
+     case 0x1e: config_reset(v); break;
+-    case 0x2b: printf("ground: audio chn %d on %d (no audio here)\n", len > 1 ? p[1] : 0, len > 2 ? p[2] : 0); break;
++    case 0x2b: audio_set_enabled(len > 1 ? p[1] : 0, len > 2 ? p[2] : 0); break;
+     case 0x2d: if (len >= 2 && p[1] == 10) radio_relay_update(p + 2, len - 2); break;
+     // Ours. Stock ignores it, and stock's ground sends it with 0 at every
+     // link-up, which must stay a no-op (the radio picks its bandwidth itself).
+diff --git a/src/unit/model.c b/src/unit/model.c
+index ea88487..df5223e 100644
+--- a/src/unit/model.c
++++ b/src/unit/model.c
+@@ -12,12 +12,13 @@
+ //  - four TX power offsets, two groups of two paths, instead of two
+ //    (radio/radio.c);
+ //  - a front-end module (FEM) switched to high power above 23 dBm, low power
+-//    otherwise and at start (radio/power.c).
++//    otherwise and at start (radio/power.c);
++//  - microphone audio to the ground on cmd 0x2b (audio/audio.c); the Lite
++//    has no microphone and ignores the command.
+ // The GT Pro 4W (board type 4861, stock's project 5, its own firmware 17.5.16)
+ // has a 4 W amplifier behind the radio chip, two antennas, its own power
+ // levels (radio/power_levels.h), no power offsets, its supply on the SoC's
+ // ADC and a PS5280 camera (camera/pipeline.c).
+-// Not done: the Lite+ also sends audio, which kestrel-air does not.
+ // The radio chip firmware and config (bb_demo_sky_cx472.img and
+ // bb_config_sky_cx472*.json on the Lite+) are picked by air/start.sh.
+ #include "unit/model.h"
+diff --git a/tests/check.h b/tests/check.h
+index 8ce185f..3250cac 100644
+--- a/tests/check.h
++++ b/tests/check.h
+@@ -25,3 +25,4 @@ void test_fov(void);
+ void test_aspect(void);
+ void test_wiring(void);
+ void test_thermal(void);
++void test_audio(void);
+diff --git a/tests/main.c b/tests/main.c
+index eb7183b..220313f 100644
+--- a/tests/main.c
++++ b/tests/main.c
+@@ -23,6 +23,7 @@ int main(void) {
+     test_aspect();
+     test_wiring();
+     test_thermal();
++    test_audio();
+     printf("%d checks, %d failed\n", checks, failures);
+     return failures != 0;
+ }
+diff --git a/tests/test_audio.c b/tests/test_audio.c
+new file mode 100644
+index 0000000..e1ddbaf
+--- /dev/null
++++ b/tests/test_audio.c
+@@ -0,0 +1,36 @@
++// The G.726LE encoder's framing: 512 samples (64 ms at 8 kHz) pack
++// LSB-first into the 192 bytes of a stock fmt 3 packet, and a reset
++// encoder is deterministic. The byte vector pins the packing order
++// (MSB-first is the other G.726 variant and would differ).
++#include "check.h"
++
++#include <stdint.h>
++#include <string.h>
++
++#include "audio/g726_enc.h"
++
++void test_audio(void) {
++    int16_t pcm[512];
++    for (int i = 0; i < 512; i++) pcm[i] = (int16_t)(((i * 37) % 2000 - 1000) * 8);
++
++    static const uint8_t want[16] = {
++        0x24, 0x49, 0x92, 0x24, 0xc9, 0xda, 0xb6, 0x6d,
++        0x18, 0x00, 0x10, 0x49, 0x92, 0x24, 0x49, 0x92,
++    };
++    g726_enc_t enc;
++    uint8_t out[192], again[192];
++    g726_enc_reset(&enc);
++    CHECK(g726_encode_512(&enc, pcm, out) == 192);
++    CHECK(memcmp(out, want, sizeof(want)) == 0);
++
++    // A fresh session resets the state: same input, same bytes.
++    g726_enc_reset(&enc);
++    CHECK(g726_encode_512(&enc, pcm, again) == 192);
++    CHECK(memcmp(out, again, sizeof(out)) == 0);
++
++    // Silence encodes to zero codes.
++    memset(pcm, 0, sizeof(pcm));
++    g726_enc_reset(&enc);
++    CHECK(g726_encode_512(&enc, pcm, out) == 192);
++    for (unsigned i = 0; i < sizeof(out); i++) CHECK(out[i] == 0);
++}

@@ -1,0 +1,1288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 17:57:15 +0000
+Subject: [PATCH] Sound: the air unit's microphone on the HDMI output
+
+A part of its own, sound/, not wired to anything yet. JitterBuffer takes the
+radio's G.726 packets, late, lost or bunched, and gives a steady 48 kHz
+stereo stream: about 110 ms waiting, the two clocks' drift taken up by up to
+0.5 % of speed, silence with soft edges where there is nothing. HdmiPlayer
+puts it on the HDMI sound card through alsa-lib, which stays optional, on
+one thread at ordinary priority that sleeps while the sound is off.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tt97jhuT1f1GohhAhBYs3S
+---
+ CMakeLists.txt                  |  15 ++
+ sound/hdmi_player.cpp           | 344 ++++++++++++++++++++++++
+ sound/hdmi_player.hpp           |  42 +++
+ sound/jitter_buffer.cpp         | 256 ++++++++++++++++++
+ sound/jitter_buffer.hpp         |  92 +++++++
+ tools/test/hdmi_player_test.cpp | 463 ++++++++++++++++++++++++++++++++
+ 6 files changed, 1212 insertions(+)
+ create mode 100644 sound/hdmi_player.cpp
+ create mode 100644 sound/hdmi_player.hpp
+ create mode 100644 sound/jitter_buffer.cpp
+ create mode 100644 sound/jitter_buffer.hpp
+ create mode 100644 tools/test/hdmi_player_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b703d2c..ed3348a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -214,6 +214,20 @@ kestrel_module(platform FOLDERS platform DEPS hal bsp render display system
+ kestrel_module(dvr FOLDERS dvr DEPS platform system
+     SOURCES dvr/camera_track.cpp dvr/rec_tracks.cpp dvr/h264_cfr.cpp dvr/hevc_repair.cpp dvr/dvr.cpp dvr/dvr_sink.cpp dvr/writer.cpp dvr/mp4.cpp
+             dvr/dvr_library.cpp dvr/dvr_recover.cpp dvr/screenshot.cpp)
++# The air unit's microphone on the HDMI output. alsa-lib is optional: without
++# it the player is a stub that says so (HdmiPlayer::available()), and a host
++# build needs nothing installed. On dvr for the G.726 decoder alone.
++pkg_check_modules(ALSA alsa)
++kestrel_module(sound FOLDERS sound DEPS dvr
++    SOURCES sound/jitter_buffer.cpp sound/hdmi_player.cpp
++    LIBS ${ALSA_LINK_LIBRARIES})
++target_compile_options(kg_sound PRIVATE -Wall -Wextra)
++if(ALSA_FOUND)
++    target_compile_definitions(kg_sound PRIVATE KESTREL_HAVE_ALSA)
++    target_include_directories(kg_sound PRIVATE ${ALSA_INCLUDE_DIRS})
++else()
++    message(STATUS "alsa-lib not found - no microphone audio on HDMI")
++endif()
+ # The UI's model (ui/): the menu, the HUD's data and what it looks like,
+ # engine-independent - no GPU, no toolkit. Two engines draw it, each on its
+ # own GPU path and neither built on the other: the VRX Pro's (hud/, through
+@@ -381,6 +395,7 @@ if(KESTREL_TESTS)
+     kestrel_test(rec_unified_test dvr base)   # the unified recording: GPMF + JSON tracks, recovery
+     kestrel_test(overlay_recording_test dvr ui base)   # the overlay track's encoder follows REC, both receivers
+     kestrel_test(strips_recording_test dvr base)   # STREAM recordings from the joined strips: the screen first, no air switch
++    kestrel_test(hdmi_player_test sound)   # the microphone on HDMI: jitter, drift, loss; the player without a card
+     kestrel_test(recording_number_test dvr ui)   # recordings made with no clock keep their order   # a new file when the stream's parameter sets change (fpvOS#35)
+     kestrel_test(model_test radio)
+     kestrel_test(mode_pick_test)
+diff --git a/sound/hdmi_player.cpp b/sound/hdmi_player.cpp
+new file mode 100644
+index 0000000..6f92d0c
+--- /dev/null
++++ b/sound/hdmi_player.cpp
+@@ -0,0 +1,344 @@
++#include "sound/hdmi_player.hpp"
++
++#include <algorithm>
++#include <atomic>
++
++#ifdef KESTREL_HAVE_ALSA
++
++#include <alsa/asoundlib.h>
++#include <pthread.h>
++#include <sched.h>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <set>
++#include <thread>
++#include <vector>
++
++#include "base/bus.hpp"
++#include "sound/jitter_buffer.hpp"
++
++namespace sound {
++namespace {
++
++using Clock = std::chrono::steady_clock;
++constexpr unsigned kRate = JitterBuffer::kOutRate;
++constexpr snd_pcm_uframes_t kPeriod = kRate / 100;       // 10 ms
++constexpr snd_pcm_uframes_t kBuffer = kPeriod * 5;       // 50 ms: this thread may be kept waiting by the picture's
++constexpr auto kRetry = std::chrono::seconds(3);
++constexpr auto kQuiet = std::chrono::seconds(3);         // no packets for this long: say so
++constexpr int kWaitMs = 50;                              // the longest it sleeps without looking at the level
++constexpr float kGain[4] = {0, 1, 2, 4};
++
++struct Packet {
++    uint8_t bytes[JitterBuffer::kHeader + JitterBuffer::kPayload];
++};
++
++bool says_hdmi(const char* s) { return s && strcasestr(s, "hdmi"); }
++
++// alsa-lib writes its own lines to stderr on every failed try; the reason is
++// logged here, once.
++void quiet_alsa(const char*, int, const char*, int, const char*, ...) {}
++
++// The HDMI card's first playback device as "hw:<card>,<device>"; "" when there
++// is none. Never another card: that would be the box's own speaker or a USB
++// headset. KESTREL_HDMI_PCM names an ALSA device instead, for a test.
++std::string find_device() {
++    if (const char* forced = getenv("KESTREL_HDMI_PCM")) if (*forced) return forced;
++    for (int card = -1; snd_card_next(&card) == 0 && card >= 0;) {
++        char name[32];
++        snprintf(name, sizeof(name), "hw:%d", card);
++        snd_ctl_t* ctl = nullptr;
++        if (snd_ctl_open(&ctl, name, SND_CTL_NONBLOCK) < 0) continue;
++        snd_ctl_card_info_t* info;
++        snd_ctl_card_info_alloca(&info);
++        std::string found;
++        if (snd_ctl_card_info(ctl, info) == 0 &&
++            (says_hdmi(snd_ctl_card_info_get_id(info)) || says_hdmi(snd_ctl_card_info_get_name(info)) ||
++             says_hdmi(snd_ctl_card_info_get_longname(info)))) {
++            for (int dev = -1; found.empty() && snd_ctl_pcm_next_device(ctl, &dev) == 0 && dev >= 0;) {
++                snd_pcm_info_t* pcm;
++                snd_pcm_info_alloca(&pcm);
++                snd_pcm_info_set_device(pcm, unsigned(dev));
++                snd_pcm_info_set_stream(pcm, SND_PCM_STREAM_PLAYBACK);
++                if (snd_ctl_pcm_info(ctl, pcm) == 0)
++                    found = std::string(name) + "," + std::to_string(dev);
++            }
++        }
++        snd_ctl_close(ctl);
++        if (!found.empty()) return found;
++    }
++    return "";
++}
++
++// Made from the menu's or the radio's thread, this one would have its
++// real-time priority and its core: neither, or it would take time from the
++// picture.
++void ordinary_thread() {
++    pthread_setname_np(pthread_self(), "hdmi-audio");
++    sched_param p{};
++    pthread_setschedparam(pthread_self(), SCHED_OTHER, &p);
++    cpu_set_t all;
++    CPU_ZERO(&all);
++    for (int i = 0; i < CPU_SETSIZE; i++) CPU_SET(i, &all);
++    pthread_setaffinity_np(pthread_self(), sizeof(all), &all);
++}
++
++}  // namespace
++
++struct HdmiPlayer::Impl {
++    std::atomic<int> level{0};
++    bus::Ring<Packet, 16> packets;      // 1 s
++
++    mutable std::mutex m;               // the ones below; feed() takes no lock
++    std::condition_variable cv;
++    std::thread thread;
++    bool quit = false;
++    std::string problem;
++
++    // The thread's own.
++    snd_pcm_t* pcm = nullptr;
++    bool s32 = false;
++    snd_pcm_uframes_t period = kPeriod, buffer = kBuffer;
++    JitterBuffer jitter;
++    std::set<std::string> said;
++
++    void say(const std::string& line) {
++        if (said.insert(line).second) printf("HDMI audio: %s\n", line.c_str());
++    }
++    void set_problem(const char* p) {
++        std::lock_guard<std::mutex> lk(m);
++        problem = p;
++    }
++    bool stopped() {
++        if (level.load() == 0) return true;
++        std::lock_guard<std::mutex> lk(m);
++        return quit;
++    }
++    // Why it does not play: `menu` for the menu, the whole of it to the log.
++    bool failed(const char* menu, const std::string& what, int err = 0) {
++        say(what + (err ? std::string(": ") + snd_strerror(err) : ""));
++        set_problem(menu);
++        return false;
++    }
++
++    void close() {
++        if (!pcm) return;
++        snd_pcm_drop(pcm);
++        snd_pcm_close(pcm);
++        pcm = nullptr;
++    }
++
++    // The driver passes on what the screen says of its audio (the ELD, made
++    // from its EDID). Empty, the sound most likely goes nowhere, though the
++    // card plays; not all drivers keep it up to date, so it is only logged.
++    void say_what_the_screen_takes() {
++        snd_pcm_info_t* info;
++        snd_pcm_info_alloca(&info);
++        if (snd_pcm_info(pcm, info) < 0 || snd_pcm_info_get_card(info) < 0) return;
++        snd_ctl_t* ctl = nullptr;
++        const std::string name = "hw:" + std::to_string(snd_pcm_info_get_card(info));
++        if (snd_ctl_open(&ctl, name.c_str(), SND_CTL_NONBLOCK) < 0) return;
++        snd_ctl_elem_value_t* eld;
++        snd_ctl_elem_value_alloca(&eld);
++        snd_ctl_elem_value_set_interface(eld, SND_CTL_ELEM_IFACE_PCM);
++        snd_ctl_elem_value_set_name(eld, "ELD");
++        snd_ctl_elem_value_set_device(eld, snd_pcm_info_get_device(info));
++        if (snd_ctl_elem_read(ctl, eld) == 0) {
++            const auto* b = static_cast<const uint8_t*>(snd_ctl_elem_value_get_bytes(eld));
++            // Byte 5, high nibble: how many audio formats it lists.
++            if (b[0] == 0) say("the screen has told nothing of its audio (ELD empty)");
++            else if ((b[5] >> 4) == 0) say("the screen says it has no audio (ELD)");
++        }
++        snd_ctl_close(ctl);
++    }
++
++    bool open() {
++        const std::string dev = find_device();
++        if (dev.empty()) return failed("NO HDMI AUDIO", "no HDMI sound card");
++        int err = snd_pcm_open(&pcm, dev.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK);
++        if (err < 0) {
++            pcm = nullptr;
++            return failed(err == -EBUSY ? "HDMI AUDIO BUSY" : "NO HDMI AUDIO", "cannot open " + dev, err);
++        }
++        snd_pcm_hw_params_t* hw;
++        snd_pcm_hw_params_alloca(&hw);
++        period = kPeriod;
++        buffer = kBuffer;
++        const char* step = "parameters";
++        if ((err = snd_pcm_hw_params_any(pcm, hw)) >= 0 &&
++            (step = "interleaved", err = snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED)) >= 0) {
++            step = "S16/S32";
++            s32 = false;
++            if ((err = snd_pcm_hw_params_set_format(pcm, hw, SND_PCM_FORMAT_S16_LE)) < 0) {
++                err = snd_pcm_hw_params_set_format(pcm, hw, SND_PCM_FORMAT_S32_LE);
++                s32 = err >= 0;
++            }
++        }
++        if (err < 0 ||
++            (step = "stereo", err = snd_pcm_hw_params_set_channels(pcm, hw, 2)) < 0 ||
++            (step = "48 kHz", err = snd_pcm_hw_params_set_rate(pcm, hw, kRate, 0)) < 0 ||
++            (step = "period", err = snd_pcm_hw_params_set_period_size_near(pcm, hw, &period, nullptr)) < 0 ||
++            (step = "buffer", err = snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &buffer)) < 0 ||
++            (step = "set-up", err = snd_pcm_hw_params(pcm, hw)) < 0) {
++            close();
++            return failed("SCREEN REFUSED AUDIO", dev + " refused " + step, err);
++        }
++        snd_pcm_hw_params_get_period_size(hw, &period, nullptr);
++        snd_pcm_hw_params_get_buffer_size(hw, &buffer);
++        period = std::min(period, buffer);
++        snd_pcm_sw_params_t* sw;
++        snd_pcm_sw_params_alloca(&sw);
++        if ((err = snd_pcm_sw_params_current(pcm, sw)) < 0 ||
++            (err = snd_pcm_sw_params_set_start_threshold(pcm, sw, buffer / period * period)) < 0 ||
++            (err = snd_pcm_sw_params_set_avail_min(pcm, sw, period)) < 0 ||
++            (err = snd_pcm_sw_params(pcm, sw)) < 0 || (err = snd_pcm_prepare(pcm)) < 0) {
++            close();
++            return failed("NO HDMI AUDIO", dev + " cannot start", err);
++        }
++        say_what_the_screen_takes();
++        say("on " + dev + (s32 ? ", S32" : ", S16") + ", period " + std::to_string(period) + ", buffer " +
++            std::to_string(buffer) + " frames");
++        return true;
++    }
++
++    // Until the sound is turned off (true) or the device fails (false).
++    bool play() {
++        std::vector<int16_t> out(period * 2);
++        std::vector<int32_t> wide(s32 ? period * 2 : 0);
++        Packet p;
++        while (packets.pop(p)) {}       // from before the device was open
++        jitter.set_gain(kGain[level.load()]);
++        jitter.reset();
++        auto heard = Clock::now();      // the last packet
++        auto progress = heard;          // the last period the device took
++        auto pace_from = heard;
++        uint64_t paced = 0;
++        int errors = 0;                 // in a row
++        set_problem("");
++        while (!stopped()) {
++            snd_pcm_sframes_t r = snd_pcm_wait(pcm, kWaitMs);
++            const auto now = Clock::now();
++            bool any = false;
++            while (packets.pop(p)) { jitter.push(p.bytes, sizeof(p.bytes)); any = true; }
++            if (any) {
++                heard = now;
++                set_problem("");
++            } else if (now - heard > kQuiet) set_problem("NO MIC AUDIO");
++            jitter.set_gain(kGain[level.load()]);
++
++            if (r >= 0) r = snd_pcm_avail_update(pcm);
++            while (r >= snd_pcm_sframes_t(period)) {
++                jitter.pull(out.data(), period);
++                const void* data = out.data();
++                if (s32) {
++                    for (size_t i = 0; i < out.size(); i++) wide[i] = int32_t(out[i]) * 65536;
++                    data = wide.data();
++                }
++                const snd_pcm_sframes_t n = snd_pcm_writei(pcm, data, period);
++                if (n < 0) { r = n; break; }
++                r -= snd_pcm_sframes_t(period);
++                progress = now;
++                errors = 0;
++                paced += period;
++                // Not faster than sound: a device that takes all it is given
++                // (one that is gone, ALSA's null) must not turn this into a
++                // busy loop. By the second, so a clock a little off is not one.
++                const double real = std::chrono::duration<double>(Clock::now() - pace_from).count();
++                if (double(paced) > real * kRate * 1.1 + 2.0 * double(buffer)) break;
++            }
++            const double real = std::chrono::duration<double>(Clock::now() - pace_from).count();
++            if (double(paced) > real * kRate * 1.1 + double(buffer))
++                std::this_thread::sleep_for(std::chrono::milliseconds(10));
++            else if (real > 2) { pace_from = Clock::now(); paced = 0; }
++
++            if (r < 0 && r != -EAGAIN) {
++                // An underrun or a suspend is made good at once. One that comes
++                // back each time, or anything else, is a device that is gone.
++                if (++errors > 5 || snd_pcm_recover(pcm, int(r), 1) < 0)
++                    return failed("NO HDMI AUDIO", "the device stopped", int(r));
++            } else if (now - progress > std::chrono::seconds(1))
++                return failed("NO HDMI AUDIO", "the device takes no sound");
++        }
++        return true;
++    }
++
++    void run() {
++        ordinary_thread();
++        snd_lib_error_set_handler(quiet_alsa);
++        std::unique_lock<std::mutex> lk(m);
++        while (!quit) {
++            if (level.load() == 0) {
++                problem.clear();
++                cv.wait(lk, [&] { return quit || level.load() > 0; });
++                continue;
++            }
++            lk.unlock();
++            const bool ok = open() && play();
++            close();
++            lk.lock();
++            if (!ok) cv.wait_for(lk, kRetry, [&] { return quit || level.load() == 0; });
++        }
++    }
++};
++
++HdmiPlayer::HdmiPlayer() : impl_(new Impl) {}
++
++HdmiPlayer::~HdmiPlayer() {
++    {
++        std::lock_guard<std::mutex> lk(impl_->m);
++        impl_->quit = true;
++    }
++    impl_->cv.notify_all();
++    if (impl_->thread.joinable()) impl_->thread.join();
++}
++
++bool HdmiPlayer::available() { return true; }
++
++void HdmiPlayer::set_level(int level) {
++    std::lock_guard<std::mutex> lk(impl_->m);
++    impl_->level = std::clamp(level, 0, 3);
++    if (impl_->level.load() && !impl_->thread.joinable())
++        impl_->thread = std::thread([this] { impl_->run(); });
++    impl_->cv.notify_all();
++}
++
++void HdmiPlayer::feed(const uint8_t* data, size_t len) {
++    if (impl_->level.load(std::memory_order_relaxed) == 0 || !JitterBuffer::well_formed(data, len)) return;
++    Packet p;
++    std::memcpy(p.bytes, data, sizeof(p.bytes));
++    impl_->packets.push(p);
++}
++
++std::string HdmiPlayer::problem() const {
++    std::lock_guard<std::mutex> lk(impl_->m);
++    return impl_->level.load() ? impl_->problem : "";
++}
++
++}  // namespace sound
++
++#else  // no ALSA in this build
++
++namespace sound {
++
++struct HdmiPlayer::Impl {
++    std::atomic<int> level{0};
++};
++
++HdmiPlayer::HdmiPlayer() : impl_(new Impl) {}
++HdmiPlayer::~HdmiPlayer() = default;
++bool HdmiPlayer::available() { return false; }
++void HdmiPlayer::set_level(int level) { impl_->level = std::clamp(level, 0, 3); }
++void HdmiPlayer::feed(const uint8_t*, size_t) {}
++std::string HdmiPlayer::problem() const { return impl_->level.load() ? "NOT IN THIS BUILD" : ""; }
++
++}  // namespace sound
++
++#endif
++
++namespace sound {
++int HdmiPlayer::level() const { return impl_->level.load(); }
++}  // namespace sound
+diff --git a/sound/hdmi_player.hpp b/sound/hdmi_player.hpp
+new file mode 100644
+index 0000000..51616cf
+--- /dev/null
++++ b/sound/hdmi_player.hpp
+@@ -0,0 +1,42 @@
++#pragma once
++// The air unit's microphone on the screen's speakers: the receiver's HDMI
++// sound card, through alsa-lib where the build has it (elsewhere available()
++// is false and the rest does nothing).
++//
++// One thread of its own, at ordinary priority: the picture always goes first.
++// It sleeps while the sound is off. While it is on it keeps the card open and
++// plays silence between flights, so the screen's own wake-up mute is over
++// before there is something to hear. A card that is missing, busy, refuses or
++// goes away (a new screen mode) is tried again every few seconds.
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <string>
++
++namespace sound {
++
++class HdmiPlayer {
++public:
++    HdmiPlayer();
++    ~HdmiPlayer();                      // stops and joins
++    HdmiPlayer(const HdmiPlayer&) = delete;
++    HdmiPlayer& operator=(const HdmiPlayer&) = delete;
++
++    static bool available();            // built with ALSA (says nothing about the hardware)
++    // 0 off, 1 low, 2 medium, 3 high. Any thread; the player's own thread
++    // opens and closes the device, so this never waits for it.
++    void set_level(int level);
++    int  level() const;
++    // One audio packet, always from the same thread (the radio's): copied, never
++    // waits. While the player's thread is behind, new ones are dropped.
++    void feed(const uint8_t* data, size_t len);
++    // For the menu: "" when playing or off, else a short reason such as
++    // "NO HDMI AUDIO", or "NO MIC AUDIO" when no packets come.
++    std::string problem() const;
++
++private:
++    struct Impl;
++    std::unique_ptr<Impl> impl_;
++};
++
++}  // namespace sound
+diff --git a/sound/jitter_buffer.cpp b/sound/jitter_buffer.cpp
+new file mode 100644
+index 0000000..1fec82e
+--- /dev/null
++++ b/sound/jitter_buffer.cpp
+@@ -0,0 +1,256 @@
++#include "sound/jitter_buffer.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++
++namespace sound {
++namespace {
++
++using JB = JitterBuffer;
++
++// In 8 kHz samples (8 a millisecond).
++constexpr int kPrefill = 2 * JB::kPacketSamples;   // waiting when the sound starts, a packet just in
++constexpr int kTarget = 880;                       // the mean wait held from then on: 110 ms
++constexpr int kJustIn = kTarget + JB::kPacketSamples / 2;   // that mean, as it is when a packet is just in
++constexpr int kCap = 2000;                         // 250 ms
++constexpr int kExtraStep = 256, kExtraMax = 512;
++constexpr int kFade = 40;                          // 5 ms
++
++constexpr uint64_t kGiveBackFrames = uint64_t(JB::kOutRate) * 120;
++constexpr double kMeanSeconds = 2.0;
++// The speed's change per sample the wait is off by: all of kMaxAdjust at 40 ms.
++// The wait then settles in some 8 s, well apart from the mean's 2 s, so the
++// two do not swing against each other.
++constexpr double kAdjustPerSample = JB::kMaxAdjust / 320;
++
++// The limiter's ceiling, and how it lets go: over 200 ms.
++constexpr float kCeiling = 0.85f * 32767.0f;
++const float kRelease = std::exp(-1.0f / (0.2f * JB::kOutRate));
++constexpr float kGainStep = 0.002f;                // one-pole, about 10 ms
++
++// The interpolation filter: a Kaiser-windowed sinc, kTaps input samples
++// wide, at kPhases places between two of them (and linearly in between, which
++// leaves an error some 80 dB down). It passes to 3.2 kHz and stops the images
++// above 4.3 kHz.
++constexpr int kTaps = 32, kBefore = kTaps / 2 - 1, kAfter = kTaps / 2;
++constexpr int kPhases = 128;
++
++struct Filter {
++    float h[kPhases + 1][kTaps];
++    Filter() {
++        constexpr double kCutoff = 0.94, kBeta = 6.8, kPi = 3.14159265358979323846;
++        auto bessel = [](double x) {
++            double sum = 1, term = 1;
++            for (int k = 1; k < 30; k++) { term *= (x / (2 * k)) * (x / (2 * k)); sum += term; }
++            return sum;
++        };
++        for (int p = 0; p <= kPhases; p++) {
++            double c[kTaps], sum = 0;
++            for (int k = 0; k < kTaps; k++) {
++                const double t = k - kBefore - double(p) / kPhases;
++                const double u = t / (kTaps / 2);
++                const double w = std::fabs(u) >= 1 ? 0 : bessel(kBeta * std::sqrt(1 - u * u)) / bessel(kBeta);
++                const double x = kPi * kCutoff * t;
++                c[k] = w * (std::fabs(x) < 1e-9 ? 1 : std::sin(x) / x);
++                sum += c[k];
++            }
++            for (int k = 0; k < kTaps; k++) h[p][k] = float(c[k] / sum);
++        }
++    }
++};
++const Filter& filter() {
++    static const Filter f;
++    return f;
++}
++
++}  // namespace
++
++JitterBuffer::JitterBuffer() {
++    filter();
++    buf_.reserve(8192);
++    reset();
++}
++
++void JitterBuffer::reset() {
++    decoder_.reset();
++    buf_.assign(kBefore, 0.0f);
++    pos_ = kBefore;
++    playing_ = have_last_ = ran_dry_ = false;
++    refused_ = extra_ = 0;
++    steady_frames_ = 0;
++    adjust_ = 0;
++    fade_ = 0;
++    gain_ = gain_target_;
++    peak_ = 0;
++}
++
++bool JitterBuffer::well_formed(const uint8_t* p, size_t len) {
++    return p && len >= kHeader + kPayload && p[1] == 0x10 && p[2] == 3;
++}
++
++double JitterBuffer::waiting() const {
++    return std::max(0.0, double(buf_.size()) - pos_);
++}
++
++// Lets go of what is played, but for the filter's history.
++void JitterBuffer::compact() {
++    const size_t gone = at() - kBefore;
++    buf_.erase(buf_.begin(), buf_.begin() + ptrdiff_t(gone));
++    pos_ -= double(gone);
++}
++
++// Silence that the last sample falls into, not an edge.
++void JitterBuffer::append_silence(size_t n) {
++    const float last = buf_.back();
++    for (size_t i = 0; i < n; i++)
++        buf_.push_back(i < size_t(kFade) ? last * (1 - float(i + 1) / kFade) : 0.0f);
++}
++
++void JitterBuffer::append_packet(const uint8_t* payload, bool fade_in) {
++    int16_t pcm[kPacketSamples];
++    const size_t n = decoder_.decode(payload, kPayload, pcm);
++    for (size_t i = 0; i < n; i++)
++        buf_.push_back(fade_in && i < size_t(kFade) ? pcm[i] * (float(i) / kFade) : float(pcm[i]));
++    stats_.packets++;
++}
++
++// Goes on n samples later, crossfaded from where it was. Waiting: more than
++// n + kFade.
++void JitterBuffer::skip(size_t n) {
++    const size_t from = at(), to = from + n;
++    for (size_t i = 0; i < size_t(kBefore); i++) buf_[to - 1 - i] = buf_[from - 1 - i];
++    for (size_t i = 0; i < size_t(kFade); i++) {
++        const float w = float(i) / kFade;
++        buf_[to + i] = buf_[from + i] * (1 - w) + buf_[to + i] * w;
++    }
++    pos_ += double(n);
++    stats_.dropped += n;
++}
++
++void JitterBuffer::push(const uint8_t* p, size_t len) {
++    if (!well_formed(p, len)) { stats_.malformed++; return; }
++    const uint8_t seq = p[3] & 0x3f;
++    const uint32_t pts = uint32_t(p[4]) | uint32_t(p[5]) << 8 | uint32_t(p[6]) << 16 | uint32_t(p[7]) << 24;
++
++    // What came between this packet and the last. The sequence alone wraps in
++    // 4 s; the capture time tells a long gap and a restarted sender from it.
++    int missing = 0;
++    bool restart = false, gap = false;
++    if (have_last_) {
++        const int step = (seq - last_seq_) & 0x3f;
++        const int64_t ms = int32_t(pts - last_pts_);
++        const bool behind = (step == 0 && ms == 0) || (step >= 64 - 8 && ms <= 0 && ms > -1000);
++        // A few repeats are the radio's; more is a sender that began anew a
++        // little below where it was.
++        if (behind && ++refused_ <= 4) { stats_.repeated++; return; }
++        const int64_t by_time = (ms + kPacketMs / 2) / kPacketMs;
++        if (behind) restart = true;
++        else if ((step == 1 && ms > -1000 && ms < 1000) || (ms > 0 && by_time == 1)) {}   // the next one
++        else if (ms > 0 && std::llabs(by_time - step) <= 1 && step > 1 && step <= kMaxFill + 1) missing = step - 1;
++        else if (ms > 0 && by_time > 1 && (by_time & 0x3f) == step) gap = true;           // the same sender, much later
++        else restart = true;
++    }
++    refused_ = 0;
++    have_last_ = true;
++    last_seq_ = seq;
++    last_pts_ = pts;
++
++    compact();
++    const bool seam = restart || gap;
++    if (seam) stats_.restarts++;
++    if (restart) decoder_.reset();
++    stats_.lost += uint64_t(missing);
++    // Run dry while the sender went on: the wait was too short for this link.
++    if (ran_dry_ && !seam) extra_ = std::min(extra_ + kExtraStep, kExtraMax);
++    ran_dry_ = false;
++    // The lost ones' time is kept where sound still waits to be played; where
++    // none does, their silence has been heard already.
++    if (waiting() >= 1) {
++        if (missing) append_silence(size_t(missing) * kPacketSamples);
++        else if (seam) append_silence(kFade);
++    }
++    append_packet(p + kHeader, missing || seam);
++
++    if (playing_ && waiting() > kCap + extra_ / 2) {
++        skip(size_t(waiting()) - size_t(kJustIn + extra_));
++        mean_ = kTarget + extra_;
++    } else if (!playing_ && waiting() > 2 * kCap) {
++        pos_ += waiting() - kCap;   // nobody pulls: the newest is enough
++    }
++}
++
++// The sound starts with the wait where it is to stay: what is too much is let
++// go (it grew while nothing was heard), what is short is silence first.
++void JitterBuffer::begin() {
++    compact();
++    const size_t want = size_t(kJustIn + extra_), have = size_t(waiting());
++    std::fill(buf_.begin(), buf_.begin() + kBefore, 0.0f);
++    if (have > want) {
++        buf_.erase(buf_.begin() + kBefore, buf_.begin() + ptrdiff_t(kBefore + have - want));
++        stats_.dropped += have - want;
++    }
++    for (int i = 0; i < kFade; i++) buf_[size_t(kBefore + i)] *= float(i) / kFade;
++    if (have < want) buf_.insert(buf_.begin() + kBefore, want - have, 0.0f);
++    pos_ = kBefore;
++    playing_ = true;
++    mean_ = kTarget + extra_;
++    adjust_ = 0;
++    steady_frames_ = 0;
++}
++
++// Holds what is over the ceiling down as a whole, so a loud motor stays a
++// motor and does not turn into a square wave; the result never passes it.
++float JitterBuffer::limited(float v) {
++    peak_ = std::max(std::fabs(v), peak_ * kRelease);
++    return peak_ > kCeiling ? v * (kCeiling / peak_) : v;
++}
++
++void JitterBuffer::pull(int16_t* out, size_t frames) {
++    if (!playing_ && waiting() >= kPrefill + extra_) begin();
++    if (playing_) {
++        const double seconds = double(frames) / kOutRate;
++        mean_ += (waiting() - mean_) * std::min(1.0, seconds / kMeanSeconds);
++        adjust_ = std::clamp((mean_ - (kTarget + extra_)) * kAdjustPerSample, -kMaxAdjust, kMaxAdjust);
++        steady_frames_ += frames;
++        if (steady_frames_ > kGiveBackFrames && extra_ > 0) {
++            extra_ -= kExtraStep;
++            steady_frames_ = 0;
++        }
++    }
++    const Filter& f = filter();
++    const double step = double(kInRate) / kOutRate * (1 + adjust_);
++    for (size_t i = 0; i < frames; i++) {
++        float v = 0;
++        if (playing_) {
++            const float left = float(double(buf_.size()) - pos_ - kAfter - 1);
++            // Down as the sound runs out, up again no faster than that.
++            fade_ = std::min({fade_ + 1.0f / (kFade * (kOutRate / kInRate)), left / kFade, 1.0f});
++            if (left <= 0) {
++                playing_ = false;
++                ran_dry_ = true;
++                stats_.underruns++;
++                fade_ = 0;
++                adjust_ = 0;
++                buf_.assign(kBefore, 0.0f);
++                pos_ = kBefore;
++            } else {
++                const size_t n = at();
++                const float phase = float(pos_ - double(n)) * kPhases;
++                const int ph = std::min(int(phase), kPhases - 1);
++                const float w = phase - float(ph);
++                const float *a = f.h[ph], *b = f.h[ph + 1], *x = &buf_[n - kBefore];
++                float sa = 0, sb = 0;
++                for (int k = 0; k < kTaps; k++) { sa += a[k] * x[k]; sb += b[k] * x[k]; }
++                v = (sa + (sb - sa) * w) * fade_;
++                pos_ += step;
++            }
++        }
++        gain_ += (gain_target_ - gain_) * kGainStep;
++        const auto s = int16_t(std::lrintf(limited(v * gain_)));
++        *out++ = s;
++        *out++ = s;
++    }
++}
++
++}  // namespace sound
+diff --git a/sound/jitter_buffer.hpp b/sound/jitter_buffer.hpp
+new file mode 100644
+index 0000000..4fc4e92
+--- /dev/null
++++ b/sound/jitter_buffer.hpp
+@@ -0,0 +1,92 @@
++#pragma once
++// The air unit's microphone from radio packets to a steady 48 kHz stereo
++// stream: no threads, no clock and no sound card, so a test can run minutes of
++// it in a moment. HdmiPlayer (hdmi_player.hpp) puts it on the screen.
++//
++// push() takes the packets as they come: 64 ms of 8 kHz G.726 each, late,
++// bunched up or missing. pull() is called at the sound card's pace and always
++// fills what it is asked for, with silence when there is nothing to play.
++//
++// Between the two waits about 110 ms of sound (the sawtooth's mean: a packet
++// comes in whole, and is played out over 64 ms). The two clocks are not the
++// same: the wait is held where it should be by playing up to 0.5 % faster or
++// slower, which cannot be heard, never by a jump. A jump, with a short
++// crossfade, happens only when a burst leaves more than 250 ms waiting.
++//
++// Run dry, the sound fades out over 5 ms and starts again once enough waits.
++// Where that was the radio's jitter (the next packet follows on) a little more
++// is kept waiting from then on, and given back after two quiet minutes.
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++#include "dvr/g726.hpp"
++
++namespace sound {
++
++class JitterBuffer {
++public:
++    static constexpr int kInRate = 8000, kOutRate = 48000;
++    static constexpr int kPacketSamples = 512, kPacketMs = 64;
++    static constexpr size_t kHeader = 8, kPayload = 192;
++    static constexpr int kMaxFill = 4;          // lost packets put back as silence
++    static constexpr double kMaxAdjust = 0.005; // the most the speed is changed
++
++    struct Stats {
++        uint64_t packets = 0;      // decoded
++        uint64_t malformed = 0;    // not a fmt 3 packet
++        uint64_t repeated = 0;     // here already, or too late
++        uint64_t lost = 0;         // missing by the sequence
++        uint64_t restarts = 0;     // the sender began anew, or a long gap
++        uint64_t underruns = 0;
++        uint64_t dropped = 0;      // samples (8 kHz) skipped to shorten the wait
++    };
++
++    JitterBuffer();
++    // Everything waiting is let go, and the next packet is the first.
++    void reset();
++    // The volume: 1 is the microphone as it is. Reached over a few ms.
++    void set_gain(float gain) { gain_target_ = gain; }
++    void push(const uint8_t* packet, size_t len);
++    // `frames` stereo frames (2 * frames values), always all of them.
++    void pull(int16_t* out, size_t frames);
++
++    bool   playing() const { return playing_; }
++    double waiting_ms() const { return waiting() * 1000.0 / kInRate; }
++    double adjust() const { return adjust_; }   // the speed's change, +0.001: 0.1 % faster
++    const Stats& stats() const { return stats_; }
++    static bool well_formed(const uint8_t* packet, size_t len);
++
++private:
++    double waiting() const;                     // samples not played yet
++    size_t at() const { return size_t(pos_); }
++    void compact();
++    void append_silence(size_t n);
++    void append_packet(const uint8_t* payload, bool fade_in);
++    void skip(size_t n);
++    void begin();
++    float limited(float v);
++
++    dvr::G726Decoder24k decoder_;
++    std::vector<float> buf_;                    // 8 kHz; from history before pos_ on
++    double pos_ = 0;                            // the next output frame's place in buf_
++    bool playing_ = false;
++
++    bool have_last_ = false;                    // the sequence so far
++    uint8_t last_seq_ = 0;
++    uint32_t last_pts_ = 0;
++    int refused_ = 0;                           // repeated packets in a row
++
++    int extra_ = 0;                             // kept waiting on top, for a jittery link
++    bool ran_dry_ = false;
++    uint64_t steady_frames_ = 0;                // played since it last ran dry
++    double mean_ = 0;                           // the smoothed wait
++    double adjust_ = 0;
++
++    float fade_ = 0;                            // 0 silent .. 1
++    float gain_ = 1, gain_target_ = 1;
++    float peak_ = 0;                            // the limiter's
++    Stats stats_;
++};
++
++}  // namespace sound
+diff --git a/tools/test/hdmi_player_test.cpp b/tools/test/hdmi_player_test.cpp
+new file mode 100644
+index 0000000..b240a84
+--- /dev/null
++++ b/tools/test/hdmi_player_test.cpp
+@@ -0,0 +1,463 @@
++// The air unit's microphone on HDMI: the jitter buffer and resampler
++// (sound/jitter_buffer.hpp) on a simulated link - a tone's level, pitch and
++// distortion, clocks that drift for minutes, loss, bursts, repeats, a sender
++// that restarts, junk - and the player (sound/hdmi_player.hpp) on a machine
++// that need not have a sound card.
++//
++// With a build that has ALSA, `hdmi_player_test --play <seconds>` feeds the
++// player a 1 kHz tone in real time: on the receiver it is heard on the screen;
++// KESTREL_HDMI_PCM names another ALSA device (a file, for one).
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <thread>
++#include <vector>
++
++#include "sound/hdmi_player.hpp"
++#include "sound/jitter_buffer.hpp"
++
++using sound::HdmiPlayer;
++using sound::JitterBuffer;
++
++static int fails;
++#define CHECK(c) do { if (!(c)) { fails++; std::printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
++
++namespace {
++
++constexpr double kPi = 3.14159265358979323846;
++using Bytes = std::vector<uint8_t>;
++
++// An encoder out of the decoder: of the eight codes, the one that decodes
++// nearest to the sample.
++struct Encoder {
++    dvr::G726Decoder24k state;
++    int seq = 0;
++    uint32_t pts = 1000;
++    long n = 0;
++    Bytes packet(const std::function<double(long)>& signal) {
++        Bytes p(200, 0);
++        p[0] = 6; p[1] = 0x10; p[2] = 3; p[3] = uint8_t(seq);
++        for (int i = 0; i < 4; i++) p[size_t(4 + i)] = uint8_t(pts >> (8 * i));
++        for (int i = 0; i < 512; i++, n++) {
++            const double want = signal(n);
++            int best = 0;
++            double err = 1e9;
++            dvr::G726Decoder24k next = state;
++            for (int c = 0; c < 8; c++) {
++                auto d = state;
++                const double e = std::fabs(d.decode_code(unsigned(c)) - want);
++                if (e < err) { err = e; best = c; next = d; }
++            }
++            state = next;
++            for (int k = 0; k < 3; k++) if (best >> k & 1) p[size_t(8 + (i * 3 + k) / 8)] |= uint8_t(1 << ((i * 3 + k) % 8));
++        }
++        seq = (seq + 1) & 0x3f;
++        pts += 64;
++        return p;
++    }
++};
++std::function<double(long)> tone(double hz, double amp) {
++    return [=](long n) { return amp * std::sin(2 * kPi * hz * double(n) / 8000); };
++}
++void stamp(Bytes& p, long n) {
++    p[3] = uint8_t(n & 0x3f);
++    const uint32_t pts = uint32_t(5000 + n * 64);
++    for (int i = 0; i < 4; i++) p[size_t(4 + i)] = uint8_t(pts >> (8 * i));
++}
++
++// The best sine through x: its amplitude, frequency and what is left (rms).
++struct Fit { double amp, hz, rest; };
++Fit fit_at(const std::vector<double>& x, double rate, double hz) {
++    double ss = 0, cc = 0, sc = 0, xs = 0, xc = 0, xx = 0;
++    for (size_t i = 0; i < x.size(); i++) {
++        const double s = std::sin(2 * kPi * hz * double(i) / rate), c = std::cos(2 * kPi * hz * double(i) / rate);
++        ss += s * s; cc += c * c; sc += s * c; xs += x[i] * s; xc += x[i] * c; xx += x[i] * x[i];
++    }
++    const double det = ss * cc - sc * sc, a = (xs * cc - xc * sc) / det, b = (xc * ss - xs * sc) / det;
++    return {std::hypot(a, b), hz, std::sqrt(std::max(0.0, xx - a * xs - b * xc) / double(x.size()))};
++}
++Fit fit(const std::vector<double>& x, double rate, double hz) {
++    Fit best{0, 0, 1e18};
++    for (double width = 0.01; width > 1e-6; width /= 5) {
++        const double mid = best.hz > 0 ? best.hz : hz;
++        for (int i = -10; i <= 10; i++) {
++            const Fit f = fit_at(x, rate, mid * (1 + width * i / 10));
++            if (f.rest < best.rest) best = f;
++        }
++    }
++    return best;
++}
++
++struct Arrival { double at; Bytes data; };
++
++// Plays the arrivals (seconds, in order) out in 10 ms pulls of a card whose
++// clock is `card` times the right one; each pull is shown to `see`.
++void simulate(JitterBuffer& jb, const std::function<bool(Arrival&)>& next, double seconds, double card,
++              const std::function<void(double, const int16_t*)>& see) {
++    Arrival a;
++    bool more = next(a);
++    std::vector<int16_t> out(960);
++    for (long i = 0;; i++) {
++        const double t = double(i) * 0.01 / card;
++        if (t >= seconds) break;
++        while (more && a.at <= t) { jb.push(a.data.data(), a.data.size()); more = next(a); }
++        jb.pull(out.data(), 480);
++        see(t, out.data());
++    }
++}
++// A list of packets, one per 64 ms from now on.
++std::function<bool(Arrival&)> listed(std::vector<Arrival> v) {
++    auto i = std::make_shared<size_t>(0);
++    return [v, i](Arrival& a) { if (*i >= v.size()) return false; a = v[(*i)++]; return true; };
++}
++int biggest_step(const std::vector<int16_t>& x) {
++    int m = 0;
++    for (size_t i = 1; i < x.size(); i++) m = std::max(m, std::abs(x[i] - x[i - 1]));
++    return m;
++}
++
++// ---- the sound itself
++
++void tone_test() {
++    for (const double hz : {300.0, 1000.0, 2500.0}) {
++        Encoder enc;
++        dvr::G726Decoder24k plain;
++        std::vector<double> direct;
++        std::vector<Arrival> v;
++        for (int i = 0; i < 80; i++) {
++            v.push_back({i * 0.064, enc.packet(tone(hz, 6000))});
++            int16_t pcm[512];
++            plain.decode(v.back().data.data() + 8, 192, pcm);
++            if (i >= 60) direct.insert(direct.end(), pcm, pcm + 512);
++        }
++        for (const float gain : {1.0f, 2.0f}) {
++            JitterBuffer jb;
++            jb.set_gain(gain);
++            jb.reset();
++            std::vector<double> x;
++            bool same = true;
++            simulate(jb, listed(v), 5, 1, [&](double t, const int16_t* o) {
++                for (int i = 0; i < 480; i++) {
++                    same &= o[2 * i] == o[2 * i + 1];
++                    if (t >= 4.0 && t < 4.5) x.push_back(o[2 * i]);
++                }
++            });
++            const Fit in = fit(direct, 8000, hz), out = fit(x, 48000, hz);
++            std::printf("tone %4.0f Hz x%.0f: level %.1f (want %.1f), pitch %+.3f %%, rest %.1f dB (decoder alone %.1f dB)\n",
++                        hz, gain, out.amp, in.amp * gain, (out.hz / hz - 1) * 100, 20 * std::log10(out.rest / out.amp),
++                        20 * std::log10(in.rest / in.amp));
++            CHECK(same);
++            CHECK(std::fabs(out.amp / (in.amp * gain) - 1) < 0.03);
++            CHECK(std::fabs(out.hz / hz - 1) < 0.004);
++            // Nothing added to what the codec itself leaves.
++            CHECK(out.rest / out.amp < in.rest / in.amp * 1.15 + 0.002);
++            CHECK(jb.stats().underruns == 0 && jb.stats().dropped == 0 && jb.stats().lost == 0);
++        }
++    }
++}
++
++// A full-scale tone at the highest gain: held under the ceiling, never
++// wrapped, and still a tone.
++void loud_test() {
++    Encoder enc;
++    std::vector<Arrival> v;
++    for (int i = 0; i < 80; i++) v.push_back({i * 0.064, enc.packet(tone(400, 30000))});
++    JitterBuffer jb;
++    jb.set_gain(4);
++    std::vector<double> x;
++    std::vector<int16_t> all;
++    int top = 0;
++    simulate(jb, listed(v), 5, 1, [&](double t, const int16_t* o) {
++        for (int i = 0; i < 480; i++) {
++            top = std::max(top, std::abs(int(o[2 * i])));
++            all.push_back(o[2 * i]);
++            if (t >= 4.0 && t < 4.5) x.push_back(o[2 * i]);
++        }
++    });
++    const Fit f = fit(x, 48000, 400);
++    std::printf("loud: top %d, level %.0f, rest %.1f dB, biggest step %d\n", top, f.amp,
++                20 * std::log10(f.rest / f.amp), biggest_step(all));
++    CHECK(top <= 27853 && top > 20000);
++    CHECK(f.amp > 20000);
++    CHECK(f.rest / f.amp < 0.1);
++    CHECK(biggest_step(all) < 6000);   // a wrap would be 65535
++}
++
++// ---- the link
++
++// Four minutes with the air unit's clock off by ppm and packets up to `jitter`
++// seconds late (in order), and what the wait does.
++void drift_test(double ppm, double jitter, double max_ms) {
++    Encoder enc;
++    std::vector<Bytes> loop;
++    for (int i = 0; i < 16; i++) loop.push_back(enc.packet(tone(1000, 5000)));
++    JitterBuffer jb;
++    long n = 0;
++    double last = 0;
++    unsigned rnd = 12345;
++    double low = 1e9, high = 0, fastest = 0;
++    simulate(jb, [&](Arrival& a) {
++        rnd = rnd * 1103515245u + 12345u;
++        a.at = std::max(last, double(n) * 0.064 / (1 + ppm * 1e-6) + jitter * double((rnd >> 16) & 0x7fff) / 32768);
++        last = a.at;
++        a.data = loop[size_t(n % 16)];
++        stamp(a.data, n++);
++        return true;
++    }, 240, 1, [&](double t, const int16_t*) {
++        if (t < 30) return;
++        low = std::min(low, jb.waiting_ms());
++        high = std::max(high, jb.waiting_ms());
++        fastest = std::max(fastest, std::fabs(jb.adjust()));
++    });
++    const auto& s = jb.stats();
++    std::printf("drift %+5.0f ppm, jitter %2.0f ms: waiting %.0f..%.0f ms, speed within %.2f %%, underruns %llu, dropped %llu\n",
++                ppm, jitter * 1000, low, high, fastest * 100, (unsigned long long)s.underruns, (unsigned long long)s.dropped);
++    CHECK(s.underruns == 0 && s.dropped == 0 && s.lost == 0 && s.restarts == 0);
++    CHECK(low > 5 && high < max_ms);
++    CHECK(fastest <= 0.005);
++}
++
++std::vector<Arrival> hum(int packets, double amp = 6000) {
++    Encoder enc;
++    std::vector<Arrival> v;
++    for (int i = 0; i < packets; i++) v.push_back({i * 0.064, enc.packet(tone(250, amp))});
++    return v;
++}
++std::vector<int16_t> played(JitterBuffer& jb, std::vector<Arrival> v, double seconds) {
++    std::vector<int16_t> x;
++    simulate(jb, listed(std::move(v)), seconds, 1, [&](double, const int16_t* o) {
++        for (int i = 0; i < 480; i++) x.push_back(o[2 * i]);
++    });
++    return x;
++}
++// A 250 Hz hum of 6000 moves some 200 a sample; a click would be thousands.
++constexpr int kNoClick = 700;
++
++int silent_ms(const std::vector<int16_t>& x, double from, double to) {
++    int quiet = 0, total = 0;
++    for (size_t i = size_t(from * 48000); i + 48 <= size_t(to * 48000) && i + 48 <= x.size(); i += 48) {
++        int m = 0;
++        for (size_t k = 0; k < 48; k++) m = std::max(m, std::abs(int(x[i + k])));
++        quiet += m < 30;
++        total++;
++    }
++    return total ? quiet : -1;
++}
++
++void loss_test() {
++    // One lost: its 64 ms of silence, in its place, and no click.
++    auto v = hum(100);
++    v.erase(v.begin() + 50);
++    JitterBuffer jb;
++    auto x = played(jb, v, 6.2);
++    const int quiet = silent_ms(x, 3, 4);
++    std::printf("one lost: silent %d ms, biggest step %d, underruns %llu\n", quiet, biggest_step(x),
++                (unsigned long long)jb.stats().underruns);
++    CHECK(jb.stats().lost == 1 && jb.stats().restarts == 0 && jb.stats().dropped == 0);
++    CHECK(quiet > 45 && quiet < 80);
++    CHECK(biggest_step(x) < kNoClick);
++
++    // One in twenty lost, for a minute: the time still holds.
++    v = hum(940);
++    std::vector<Arrival> some;
++    for (size_t i = 0; i < v.size(); i++) if (i % 20 != 7) some.push_back(v[i]);
++    JitterBuffer many;
++    x = played(many, some, 60);
++    std::printf("5 %% lost: lost %llu, underruns %llu, dropped %llu, waiting %.0f ms, biggest step %d\n",
++                (unsigned long long)many.stats().lost, (unsigned long long)many.stats().underruns,
++                (unsigned long long)many.stats().dropped, many.waiting_ms(), biggest_step(x));
++    CHECK(many.stats().lost == 47 && many.stats().restarts == 0);
++    CHECK(many.stats().underruns <= 2);
++    CHECK(many.waiting_ms() < 250);
++    CHECK(biggest_step(x) < kNoClick);
++
++    // Two seconds of nothing: silence, then sound again within 200 ms.
++    v = hum(120);
++    v.erase(v.begin() + 40, v.begin() + 72);
++    JitterBuffer hole;
++    x = played(hole, v, 7.5);
++    std::printf("2 s hole: restarts %llu, underruns %llu, biggest step %d\n", (unsigned long long)hole.stats().restarts,
++                (unsigned long long)hole.stats().underruns, biggest_step(x));
++    CHECK(hole.stats().restarts == 1 && hole.stats().underruns == 1);
++    CHECK(silent_ms(x, 3, 4.5) >= 1499);
++    CHECK(silent_ms(x, 4.85, 7) == 0);
++    CHECK(biggest_step(x) < kNoClick);
++}
++
++void burst_test() {
++    // A stall of 300 ms, then all of it at once, five times.
++    auto v = hum(300);
++    for (size_t k = 50; k < 300; k += 50)
++        for (size_t i = k; i < k + 5; i++) v[i].at = v[k + 4].at + 0.02;
++    JitterBuffer jb;
++    double high = 0;
++    std::vector<int16_t> x;
++    simulate(jb, listed(v), 19, 1, [&](double, const int16_t* o) {
++        high = std::max(high, jb.waiting_ms());
++        for (int i = 0; i < 480; i++) x.push_back(o[2 * i]);
++    });
++    std::printf("bursts: waiting up to %.0f ms, underruns %llu, dropped %llu, biggest step %d\n", high,
++                (unsigned long long)jb.stats().underruns, (unsigned long long)jb.stats().dropped, biggest_step(x));
++    CHECK(high <= 250);
++    CHECK(jb.stats().underruns >= 1 && jb.stats().underruns <= 5);
++    CHECK(jb.stats().lost == 0 && jb.stats().restarts == 0);
++    CHECK(biggest_step(x) < kNoClick);
++
++    // Always three at a time: it learns to wait longer, and then never runs dry.
++    v = hum(939);
++    for (size_t i = 0; i < v.size(); i++) v[i].at = v[i / 3 * 3 + 2].at;
++    JitterBuffer some, whole;
++    played(some, v, 20);
++    const auto early = some.stats().underruns;
++    x = played(whole, v, 59);
++    std::printf("threes: underruns %llu in 20 s, %llu in 59 s, dropped %llu\n", (unsigned long long)early,
++                (unsigned long long)whole.stats().underruns, (unsigned long long)whole.stats().dropped);
++    CHECK(early >= 1 && early <= 3 && whole.stats().underruns == early);
++    CHECK(whole.stats().dropped == some.stats().dropped);
++    CHECK(biggest_step(x) < kNoClick);
++}
++
++void repeat_and_restart_test() {
++    // Each packet twice, and now and then an old one again: as if once.
++    const auto v = hum(100);
++    std::vector<Arrival> twice;
++    for (size_t i = 0; i < v.size(); i++) {
++        twice.push_back(v[i]);
++        twice.push_back(v[i]);
++        if (i % 10 == 9) twice.push_back({v[i].at, v[i - 2].data});
++    }
++    JitterBuffer once, rep;
++    const auto a = played(once, v, 6.4), b = played(rep, twice, 6.4);
++    CHECK(rep.stats().repeated == 110 && rep.stats().packets == 100 && rep.stats().restarts == 0);
++    CHECK(a == b);
++
++    // The air unit is powered off and on: its sequence and time start again,
++    // at several places in the sequence.
++    for (const int before : {5, 40, 62, 64, 130}) {
++        auto r = hum(before);
++        auto fresh = hum(60);
++        for (auto& p : fresh) { p.at += before * 0.064 + 0.5; r.push_back(p); }
++        JitterBuffer jb;
++        const auto x = played(jb, r, before * 0.064 + 4.4);
++        CHECK(jb.stats().underruns == 1);
++        CHECK(jb.stats().restarts <= 1 && jb.stats().repeated <= 5);
++        CHECK(jb.stats().packets + jb.stats().repeated == uint64_t(before) + 60);
++        CHECK(silent_ms(x, before * 0.064 + 1.2, before * 0.064 + 4) == 0);
++        CHECK(biggest_step(x) < 2 * kNoClick);
++    }
++
++    // A sender that does not count: the capture time does.
++    auto still = hum(100);
++    for (auto& p : still) p.data[3] = 0;
++    JitterBuffer jb;
++    played(jb, still, 6);
++    CHECK(jb.stats().restarts == 0 && jb.stats().lost == 0 && jb.stats().packets >= 90);
++}
++
++void junk_test() {
++    auto v = hum(60);
++    std::vector<Arrival> mixed;
++    for (size_t i = 0; i < v.size(); i++) {
++        mixed.push_back(v[i]);
++        Bytes bad = v[i].data;
++        if (i % 4 == 0) bad[2] = 1;                      // another format
++        else if (i % 4 == 1) bad[1] = 0;                 // not the stock header
++        else if (i % 4 == 2) bad.resize(i * 3);          // cut short
++        else bad.clear();
++        mixed.push_back({v[i].at, bad});
++    }
++    JitterBuffer clean, jb;
++    CHECK(played(clean, v, 3.9) == played(jb, mixed, 3.9));
++    CHECK(jb.stats().malformed == 60 && jb.stats().packets == 60);
++    jb.push(nullptr, 0);
++    CHECK(jb.stats().malformed == 61);
++
++    // Well-formed noise with any header: whatever it is, it stays in bounds.
++    unsigned rnd = 1;
++    std::vector<int16_t> out(2 * 777);
++    double high = 0;
++    for (int i = 0; i < 20000; i++) {
++        Bytes p(200);
++        for (auto& b : p) { rnd = rnd * 1103515245u + 12345u; b = uint8_t(rnd >> 16); }
++        p[1] = 0x10; p[2] = 3;
++        if (i % 3) stamp(p, i);
++        jb.set_gain(float(i % 5));
++        jb.push(p.data(), p.size());
++        if (i % 7 < 5) jb.pull(out.data(), size_t(1 + (rnd >> 16) % 777));
++        high = std::max(high, jb.waiting_ms());
++    }
++    CHECK(high <= 1000);
++}
++
++// ---- the player
++
++void player_test() {
++    using namespace std::chrono;
++    const auto packet = hum(1)[0].data;
++    {
++        HdmiPlayer p;
++        CHECK(p.level() == 0 && p.problem().empty());
++        p.feed(packet.data(), packet.size());
++        p.set_level(9);
++        CHECK(p.level() == 3);
++        p.set_level(-1);
++        CHECK(p.level() == 0);
++    }
++    const auto t0 = steady_clock::now();
++    {
++        HdmiPlayer p;
++        for (int i = 0; i < 50; i++) {
++            p.set_level(i % 4);
++            for (int k = 0; k < 40; k++) p.feed(packet.data(), packet.size());
++            p.feed(nullptr, 0);
++        }
++        p.set_level(2);
++        std::this_thread::sleep_for(milliseconds(200));
++        std::printf("player: %s, problem \"%s\"\n", HdmiPlayer::available() ? "with ALSA" : "a stub", p.problem().c_str());
++        CHECK(HdmiPlayer::available() || !p.problem().empty());
++        const auto t = steady_clock::now();
++        p.set_level(0);
++        CHECK(steady_clock::now() - t < milliseconds(50));
++        CHECK(p.problem().empty());
++        p.set_level(1);
++    }   // stops while it waits to try again
++    CHECK(steady_clock::now() - t0 < seconds(2));
++}
++
++int play(double seconds) {
++    HdmiPlayer p;
++    p.set_level(1);
++    Encoder enc;
++    const auto t0 = std::chrono::steady_clock::now();
++    std::string said = "-";
++    for (int i = 0; i * 0.064 < seconds; i++) {
++        const auto d = enc.packet(tone(1000, 6000));
++        std::this_thread::sleep_until(t0 + std::chrono::milliseconds(64 * i));
++        p.feed(d.data(), d.size());
++        if (p.problem() != said) { said = p.problem(); std::printf("%6.2f s: \"%s\"\n", i * 0.064, said.c_str()); }
++    }
++    return p.problem().empty() ? 0 : 1;
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++    if (argc == 3 && !std::strcmp(argv[1], "--play")) return play(std::atof(argv[2]));
++    tone_test();
++    loud_test();
++    for (const double ppm : {0.0, 300.0, -300.0, 1000.0, -1000.0}) drift_test(ppm, 0, 200);
++    drift_test(200, 0.04, 200);
++    drift_test(-200, 0.04, 200);
++    loss_test();
++    burst_test();
++    repeat_and_restart_test();
++    junk_test();
++    player_test();
++    if (fails) { std::printf("%d failed\n", fails); return 1; }
++    std::printf("hdmi_player_test: ok\n");
++    return 0;
++}

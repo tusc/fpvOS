@@ -87,7 +87,29 @@ won't link anyway, bind it again from the menu.
 | A recording is gone | The goggle deletes the oldest `fpvOS_` recordings before a new one starts when less than 300 MB is free. Copy what you want to keep. |
 | The gallery is empty or missing a flight | It lists only recordings that play. A recording cut short, by a power loss for example, may not. |
 | Recordings have no HUD | **DVR › Source** is on **FPV**, which records the air unit's stream as it is. Use **SCREEN** for video and HUD. |
+| No sound in a recording | It takes a VRX Pro and an Ascent Lite+, both on this version, and **DVR › Audio Record** ON before the recording starts. |
+| No sound on the screen or glasses | **DVR › HDMI Sound** is OFF by default. It takes a VRX Pro and an Ascent Lite+, both on this version, and a screen with speakers or a headphone output, its own volume up. Then [check the sound card](#checking-the-hdmi-sound-card). The other receivers have no HDMI audio driver yet. |
 | The card is full | Delete from the gallery (**Down** on a clip), or copy them to a computer first. See [DVR and the gallery](GUIDE.md#dvr-and-the-gallery). |
+
+### Checking the HDMI sound card
+
+HDMI sound has not been tested on hardware yet. The kernel has the drivers, but
+the sound card itself comes from the goggle's stock device tree, and nobody has
+checked yet that it is switched on there. Connect the goggle
+[over USB](INSTALL.md#connecting-over-usb-advanced), then:
+
+```sh
+ssh root@192.168.3.1 'cat /proc/asound/cards'                       # the sound cards
+ssh root@192.168.3.1 'cat /proc/device-tree/hdmi-sound/status'      # okay, or disabled
+ssh root@192.168.3.1 'grep -i audio /var/log/kestrel-gnd.log'       # what the app says
+```
+
+- **A card with `hdmi` in its name** (`rockchiphdmi`, for example): the goggle's
+  side is there, and the log says why it does not play.
+- **No such card**: HDMI Sound cannot work on this image. Please report it with
+  all three outputs and `dmesg`. Audio Record does not need the card.
+
+The image has no `aplay`.
 
 ## The menu, the clock and the WiFi view
 

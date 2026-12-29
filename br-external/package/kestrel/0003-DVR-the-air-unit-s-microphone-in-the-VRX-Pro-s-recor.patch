@@ -1,0 +1,1421 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 18:03:27 +0000
+Subject: [PATCH] DVR: the air unit's microphone in the VRX Pro's recordings
+
+DvrRecorder records the audio packets the AR9311s' recorder takes (fmt 3,
+G.726) as an AAC track, in camera and screen recordings alike:
+set_audio_enabled() is read at REC, audio_session() says whether the
+running recording wants packets, feed_audio() takes one from the radio's
+thread. Off, the files are the same bytes as before.
+
+dvr/mic_track places them. Both kinds of recording stamp their pictures
+with their arrival, so the packets go by theirs: the first says where the
+audio starts, the rest follow one after the other with silence for lost
+ones, and audio more than 200 ms from its place is moved there - after a
+paused screen recording, whose timeline stops, or a stream that stood. A
+packet waits for the pictures of the half second after it, so a burst of
+late ones is not taken for a loss. A recording that goes on in a new file
+takes its audio along.
+
+vo-aacenc's output decodes 1600 samples late, 200 ms at 8 kHz (measured,
+and measured again by the test). The delay is made up to two whole AAC
+frames and those left out of the file, so no player needs an edit list.
+
+CameraTrack: the newest picture's arrival and place can be read, also
+without an inbox; audio samples are sync samples (the plain file's stss
+said that none was).
+
+vo-aacenc is found as cmake/ascent.cmake does; without it recordings are
+video-only. audio_record_test runs in this build too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tt97jhuT1f1GohhAhBYs3S
+---
+ CMakeLists.txt                |  19 +
+ dvr/aac_encoder.hpp           |   4 +
+ dvr/camera_track.cpp          |   6 +-
+ dvr/camera_track.hpp          |   7 +-
+ dvr/dvr.cpp                   |  22 ++
+ dvr/dvr.hpp                   |  31 ++
+ dvr/mic_track.cpp             | 264 +++++++++++++
+ dvr/mic_track.hpp             | 105 ++++++
+ tools/test/mic_track_test.cpp | 689 ++++++++++++++++++++++++++++++++++
+ 9 files changed, 1144 insertions(+), 3 deletions(-)
+ create mode 100644 dvr/mic_track.cpp
+ create mode 100644 dvr/mic_track.hpp
+ create mode 100644 tools/test/mic_track_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ed3348a..642349d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -211,6 +211,17 @@ kestrel_module(platform FOLDERS platform DEPS hal bsp render display system
+     SOURCES platform/caps.cpp platform/kms_gles.cpp platform/gles_hud_layer.cpp platform/supply.cpp platform/temperature.cpp platform/pwm_beeper.cpp platform/box_beeper.cpp ${KESTREL_PLATFORM_SRC}
+             ${KESTREL_PANEL_SRC} platform/rc_buttons.cpp
+     LIBS ${GFX_LIBRARIES} ${DRM_LIBRARIES} ${CAIRO_LIBRARIES})
++# The recordings' audio track's AAC encoder: vo-aacenc, as cmake/ascent.cmake
++# finds it. Without it recordings are video-only (dvr/aac_encoder.hpp).
++set(_aac_libs "")
++find_library(VO_AACENC_LIB NAMES vo-aacenc)
++find_path(VO_AACENC_INCLUDE_DIR vo-aacenc/voAAC.h)
++if(VO_AACENC_LIB AND VO_AACENC_INCLUDE_DIR)
++    message(STATUS "vo-aacenc: ${VO_AACENC_LIB} (DVR audio track on)")
++    set(_aac_libs ${VO_AACENC_LIB})
++else()
++    message(STATUS "vo-aacenc not found - DVR recordings will be video-only")
++endif()
+ kestrel_module(dvr FOLDERS dvr DEPS platform system
+     SOURCES dvr/camera_track.cpp dvr/rec_tracks.cpp dvr/h264_cfr.cpp dvr/hevc_repair.cpp dvr/dvr.cpp dvr/dvr_sink.cpp dvr/writer.cpp dvr/mp4.cpp
+             dvr/dvr_library.cpp dvr/dvr_recover.cpp dvr/screenshot.cpp)
+@@ -227,6 +238,11 @@ if(ALSA_FOUND)
+     target_include_directories(kg_sound PRIVATE ${ALSA_INCLUDE_DIRS})
+ else()
+     message(STATUS "alsa-lib not found - no microphone audio on HDMI")
++            dvr/dvr_library.cpp dvr/dvr_recover.cpp dvr/screenshot.cpp dvr/aac_encoder.cpp dvr/mic_track.cpp
++    LIBS ${_aac_libs})
++if(_aac_libs)
++    target_compile_definitions(kg_dvr PRIVATE KESTREL_HAVE_VO_AACENC)
++    target_include_directories(kg_dvr PRIVATE ${VO_AACENC_INCLUDE_DIR})
+ endif()
+ # The UI's model (ui/): the menu, the HUD's data and what it looks like,
+ # engine-independent - no GPU, no toolkit. Two engines draw it, each on its
+@@ -396,6 +412,9 @@ if(KESTREL_TESTS)
+     kestrel_test(overlay_recording_test dvr ui base)   # the overlay track's encoder follows REC, both receivers
+     kestrel_test(strips_recording_test dvr base)   # STREAM recordings from the joined strips: the screen first, no air switch
+     kestrel_test(hdmi_player_test sound)   # the microphone on HDMI: jitter, drift, loss; the player without a card
++    kestrel_test(mic_track_test dvr base)      # the air unit's microphone in a recording: where its packets go
++    # The microphone in the other recorder's files (the AR9311s'), which this build does not have.
++    kestrel_test(audio_record_test dvr base SOURCES dvr/stream_recorder.cpp)
+     kestrel_test(recording_number_test dvr ui)   # recordings made with no clock keep their order   # a new file when the stream's parameter sets change (fpvOS#35)
+     kestrel_test(model_test radio)
+     kestrel_test(mode_pick_test)
+diff --git a/dvr/aac_encoder.hpp b/dvr/aac_encoder.hpp
+index a9c789f..a3c64f3 100644
+--- a/dvr/aac_encoder.hpp
++++ b/dvr/aac_encoder.hpp
+@@ -23,6 +23,10 @@ public:
+     static constexpr int kChannels = 1;
+     static constexpr int kBitrate = 16000;
+     static constexpr int kFrameSamples = 1024;   // per channel, AAC-LC
++    // What a decoder gives back is this much later than what went in (200 ms
++    // here): vo-aacenc 0.1.3's look-ahead for its block switching and the
++    // transform's overlap. Measured (mic_track_test does it again).
++    static constexpr int kDelaySamples = 1600;
+ 
+     AacEncoder();
+     ~AacEncoder();
+diff --git a/dvr/camera_track.cpp b/dvr/camera_track.cpp
+index 89d15da..f0a372c 100644
+--- a/dvr/camera_track.cpp
++++ b/dvr/camera_track.cpp
+@@ -320,7 +320,9 @@ void CameraTrack::close() {
+ 
+ int CameraTrack::write_audio(const uint8_t* p, size_t n, int duration) {
+     if (!mux_ || audio_id_ < 0) return MP4E_STATUS_BAD_ARGUMENTS;
+-    return MP4E_put_sample(mux_->mux, audio_id_, p, int(n), duration, MP4E_SAMPLE_DEFAULT);
++    // Each a sync sample, as AAC's are: otherwise the plain file says that
++    // the track has none (an empty stss), and nothing to seek to.
++    return MP4E_put_sample(mux_->mux, audio_id_, p, int(n), duration, MP4E_SAMPLE_RANDOM_ACCESS);
+ }
+ 
+ bool CameraTrack::write_sets() {
+@@ -360,10 +362,10 @@ int CameraTrack::write_picture(const uint8_t* p, size_t n, int d, uint64_t mono_
+     const int rc = mp4_h26x_write_nal(&mux_->video, p, int(n), d);
+     if (rc != MP4E_STATUS_OK) return rc;
+     ++pictures_;
+-    if (!inbox_) return rc;
+     if (gyro_ && !imu.empty()) gyro_->add(imu, ticks_);
+     if (mono_us) { last_mono_ = mono_us; last_mono_ticks_ = ticks_; }
+     ticks_ += uint64_t(d > 0 ? d : nominal_);
++    if (!inbox_) return rc;
+     take_inbox();
+     write_due(false);
+     return rc;
+diff --git a/dvr/camera_track.hpp b/dvr/camera_track.hpp
+index 572848f..fd050a6 100644
+--- a/dvr/camera_track.hpp
++++ b/dvr/camera_track.hpp
+@@ -135,7 +135,7 @@ public:
+     void attach(std::shared_ptr<RecInbox> inbox, bool screen = false) { inbox_ = std::move(inbox); screen_ = screen; }
+     void set_screen(bool on) { screen_ = on; }   // (without an inbox: video only)
+     // The recording's AAC audio track (the air unit's microphone,
+-    // dvr/stream_recorder.cpp): set before open(), so it is in the moov
++    // dvr/stream_recorder.cpp, dvr/mic_track.hpp): set before open(), so it is in the moov
+     // from the start and in the header's tracks map; clear_audio() for a
+     // file without one. timescale ticks a second, channels, the
+     // AudioSpecificConfig as DSI, each sample's default duration in
+@@ -177,6 +177,11 @@ public:
+     int meta_track() const { return meta_id_; }
+     int audio_track() const { return audio_id_; }
+     uint64_t ticks() const { return ticks_; }   // the open file's video so far, 90 kHz
++    // The newest picture written with an arrival (write_picture's mono_us; 0:
++    // none in the open file) and where it is in the file, for a track that
++    // is placed by its own arrivals (dvr/mic_track.hpp).
++    uint64_t last_picture_us() const { return last_mono_; }
++    uint64_t last_picture_ticks() const { return last_mono_ticks_; }
+     static bool refused(int status);   // neither OK nor BAD_ARGUMENTS: the muxer failed
+     uint64_t pictures() const { return pictures_; }   // the open file's, written
+ 
+diff --git a/dvr/dvr.cpp b/dvr/dvr.cpp
+index a959723..0d4f0db 100644
+--- a/dvr/dvr.cpp
++++ b/dvr/dvr.cpp
+@@ -59,6 +59,7 @@ int DVR::open_mux(int frm_width, int frm_height) {
+ 	make_writer();
+ 	if (!cam_) cam_ = std::make_unique<dvr::CameraTrack>(codec == VideoCodec::H265, video_framerate);
+ 	cam_->attach(inbox_);   // the GPMF and JSON tracks (none: video only)
++	if (mic_) mic_->begin(*cam_);
+ 	// Fragmented while recording (FMP4), made plain once stopped. The
+ 	// camera's rate is on the comment's Refresh Sync line.
+ 	const std::string comment = comment_.empty() ? std::string() : comment_with("camera", frm_width, frm_height, 0);
+@@ -82,6 +83,7 @@ int DVR::open_mux(int frm_width, int frm_height) {
+ bool DVR::next_file() {
+ 	const std::string done = filename;
+ 	const uint64_t done_pictures = cam_->pictures();
++	mic_finish();
+ 	cam_->close();
+ 	writer.reset();                 // everything written and synced
+ 	if (dvr_file) { fclose(dvr_file); dvr_file = nullptr; }
+@@ -121,6 +123,7 @@ int DVR::init(int frm_width, int frm_height) {
+ 			if (dvr_file) { fclose(dvr_file); dvr_file = NULL; }
+ 			return -1;
+ 		}
++		audio_session_ = mic_ && cam_->audio_track() >= 0;
+ 		return 0;
+ 	}
+ 
+@@ -237,12 +240,14 @@ int DVR::init(int frm_width, int frm_height) {
+ 		cam_ = std::make_unique<dvr::CameraTrack>(screen_enc->hevc(), fps);
+ 		if (inbox_) cam_->attach(inbox_, true);
+ 		else cam_->set_screen(true);
++		if (mic_) mic_->begin(*cam_);
+ 		const std::string comment = comment_.empty() ? std::string() : comment_with("screen", frm_width, frm_height, fps);
+ 		if (!cam_->open(writer.get(), frm_width, frm_height, format == DvrFormat::FMP4, comment)) {
+ 			printf("DVR: mp4_h26x_write_init failed (screen)\n");
+ 			close_mux();   // the file is closed by discard() or the destructor
+ 			return -1;
+ 		}
++		audio_session_ = mic_ && cam_->audio_track() >= 0;
+ 	}
+ 	// SPS/PPS first, exactly as the FPV path primes its parameter sets.
+ 	if (cam_open() && !screen_enc->header().empty())
+@@ -435,6 +440,7 @@ void DVR::run_screen_rga() {
+ 		auto r = cam_->write_picture(d, len, dur, dvr::rec_now_us());
+ 		if (!(MP4E_STATUS_OK == r || MP4E_STATUS_BAD_ARGUMENTS == r))
+ 			printf("DVR: rga mp4_h26x_write_nal err %d\n", r);
++		mic_pump();
+ 	};
+ 	int held = 0;   // H.265 with nothing to encode again: slots the next picture's duration takes in
+ 	// H.265 (no skip frames): the last composite, kept to be encoded again
+@@ -649,6 +655,7 @@ void DVR::run_dvr() {
+ 	printf("DVR::run_dvr start.\n");
+ 	if (record_screen) {
+ 		run_screen_rga();
++		mic_finish();
+ 		if (cam_) cam_->close();
+ 		rga->deinit();
+ 		screen_enc->deinit();
+@@ -695,6 +702,7 @@ void DVR::run_dvr() {
+ 		if (res == MP4E_STATUS_OK) samples_written++; else samples_dropped++;
+ 		if (!(MP4E_STATUS_OK == res || MP4E_STATUS_BAD_ARGUMENTS == res) && !write_failed_)
+ 			printf("mp4_h26x_write_nal failed with error %d\n", res);
++		mic_pump();
+ 	};
+ 
+ 	for (;;) {
+@@ -744,6 +752,7 @@ void DVR::run_dvr() {
+ 		printf("DVR: %llu pictures written, %llu dropped%s\n",
+ 		       (unsigned long long)samples_written, (unsigned long long)samples_dropped,
+ 		       samples_written ? "" : " - NO VIDEO IN THIS FILE");
++	mic_finish();
+ 	if (cam_) cam_->close();
+ 	if (record_screen) {
+ 		screen_enc->deinit();
+@@ -1076,6 +1085,7 @@ bool DvrRecorder::start_recording() {
+     if (fmt != DvrFormat::RAW) {
+         dvr->set_inbox(inbox_);
+         inbox_->set_recording(true, !screen);
++        dvr->set_audio(audio_want_);
+     }
+     // The stream's parameter sets changing under it (a new camera mode): the
+     // file done goes to the gallery, and the next is the current file.
+@@ -1141,6 +1151,7 @@ bool DvrRecorder::start_recording() {
+         stream_ = !screen;
+         running_ = true;
+         rec_screen_ = screen;
++        audio_session_ = dvr->audio_session();
+     }
+     web_reconcile();
+     return true;
+@@ -1154,6 +1165,7 @@ void DvrRecorder::stop_recording() {
+         std::lock_guard<std::mutex> lk(m_);
+         if (!running_) return;
+         running_ = false;
++        audio_session_ = false;
+         inbox_->set_recording(false);
+         dvr.swap(dvr_);
+         tid = tid_;
+@@ -1433,6 +1445,16 @@ void DvrRecorder::feed(const bus::PictureRef& pic, uint64_t us) {
+     dvr->enqueueDvrPacket(pic, us);
+ }
+ 
++void DvrRecorder::feed_audio(const uint8_t* data, size_t len) {
++    if (!audio_session_) return;   // cheap no-op with no audio recorded
++    std::shared_ptr<DVR> dvr;
++    {
++        std::lock_guard<std::mutex> lk(m_);
++        dvr = dvr_;
++    }
++    if (dvr) dvr->feed_audio(data, len);
++}
++
+ void DvrRecorder::shutdown() {
+     std::lock_guard<std::mutex> ctl(ctl_);
+     {
+diff --git a/dvr/dvr.hpp b/dvr/dvr.hpp
+index afa4023..6a9f2e5 100644
+--- a/dvr/dvr.hpp
++++ b/dvr/dvr.hpp
+@@ -16,6 +16,7 @@
+ #include "base/video_codec.hpp"
+ #include "dvr/h264_cfr.hpp"
+ #include "dvr/camera_track.hpp"
++#include "dvr/mic_track.hpp"
+ #include "dvr/param_sets.hpp"
+ #include "platform/platform.hpp"
+ #include "base/bus.hpp"
+@@ -78,6 +79,15 @@ class DVR {
+         int open_mux(int frm_width, int frm_height);
+         int frame_w_ = 0, frame_h_ = 0;   // the size open_mux was last asked for
+ 
++        // The air unit's microphone, as cam_'s audio track (set_audio): made
++        // before init(), run on the recording's thread but for its feed().
++        std::unique_ptr<dvr::MicTrack> mic_;
++        std::atomic<bool> audio_session_{false};
++        // The microphone after a picture, and at the end of a file (before
++        // cam_ closes). Nothing once the card has stopped taking the file.
++        void mic_pump() { if (mic_ && cam_open() && !write_failed_) mic_->pump(*cam_); }
++        void mic_finish() { if (mic_ && cam_open() && !write_failed_) mic_->finish(*cam_); }
++
+         std::string split_base_;       // "<dir>/fpvOS.mp4" (set_split)
+         std::function<void(const std::string&, const std::string&)> on_split_;
+         bool next_file();
+@@ -305,6 +315,16 @@ class DVR {
+         // Before init(): the unified recording's data tracks (camera recordings
+         // only): GPMF from the IMU SEI, the JSON metadata, registered tracks.
+         void set_inbox(std::shared_ptr<dvr::RecInbox> in) { inbox_ = std::move(in); }
++        // Before init(): the air unit's microphone with the video, in a file
++        // that has a muxer (not RAW, not the web view's encoder).
++        void set_audio(bool on) {
++            if (on && to_file && (record_screen || format != DvrFormat::RAW)) mic_ = std::make_unique<dvr::MicTrack>();
++            else mic_.reset();
++        }
++        // After init(): the file has an audio track, for feed_audio()'s
++        // packets (mic_track.hpp; from any thread, dropped without one).
++        bool audio_session() const { return audio_session_; }
++        void feed_audio(const uint8_t* data, size_t len) { if (audio_session_) mic_->feed(data, len); }
+         // Queue depth, so producers can drop instead of growing it without
+         // bound. A screen frame is ~8MB; letting these pile up OOM-killed the
+         // process at 637MB RSS.
+@@ -386,6 +406,15 @@ class DvrRecorder : public RecordingTarget {
+         void set_paused(bool on) { paused_.store(on, std::memory_order_relaxed); }
+         bool paused() const { return paused_.load(std::memory_order_relaxed); }
+ 
++        // DVR > Audio Record: recordings from the next REC on have the air
++        // unit's microphone (any thread; read when one starts).
++        void set_audio_enabled(bool on) { audio_want_ = on; }
++        // The running recording has an audio track and wants its packets.
++        bool audio_session() const { return audio_session_; }
++        // One of the air unit's audio packets (mic_track.hpp), from the
++        // radio's thread: copied and queued, or dropped with no session.
++        void feed_audio(const uint8_t* data, size_t len);
++
+         // VPS/SPS/PPS for the stream. A recording started mid-stream begins at
+         // an IDR with no parameter sets ahead of it, so the muxer writes an
+         // empty hvcC and the file decodes to black. These are replayed into the
+@@ -447,6 +476,8 @@ class DvrRecorder : public RecordingTarget {
+         std::atomic<bool>    test_recording_{false};
+         std::atomic<bool>    stream_{false};    // records_stream(): the running recording's
+         std::atomic<bool>    paused_{false};
++        std::atomic<bool>    audio_want_{false};      // set_audio_enabled()'s
++        std::atomic<bool>    audio_session_{false};
+         std::string          file_;
+         // A stopped recording still being written out (finish_recording);
+         // finished_cv_ says when it is done.
+diff --git a/dvr/mic_track.cpp b/dvr/mic_track.cpp
+new file mode 100644
+index 0000000..df31b7f
+--- /dev/null
++++ b/dvr/mic_track.cpp
+@@ -0,0 +1,264 @@
++#include "dvr/mic_track.hpp"
++
++#include <algorithm>
++#include <atomic>
++#include <cstdio>
++#include <cstring>
++
++#include "dvr/camera_track.hpp"
++#include "dvr/mp4_api.hpp"
++
++namespace dvr {
++
++namespace {
++
++constexpr int kFrame = AacEncoder::kFrameSamples;
++// What the decoder gives back is kDelaySamples late. The delay is made up to
++// whole AAC frames with silence, and those frames are left out of the file:
++// the first one in it is then the file's first 128 ms, in every player (an
++// edit list saying as much is ignored by some, and there is none in a file
++// cut short).
++constexpr int kPrimingFrames = (AacEncoder::kDelaySamples + kFrame - 1) / kFrame;
++constexpr int kPrimingSilence = kPrimingFrames * kFrame - AacEncoder::kDelaySamples;
++// AAC frames encoded at one picture, at most: the silence before a microphone
++// that starts late is caught up over some pictures instead of holding them up.
++constexpr int kFramesAPicture = 8;
++
++int64_t samples_of_us(int64_t us) { return us * AacEncoder::kSampleRate / 1000000; }
++int64_t samples_of_ticks(uint64_t ticks) { return int64_t(ticks * AacEncoder::kSampleRate / 90000); }
++
++// How many packets on `to` is from `from`: 1 is the next one. A step too long
++// to be believed (64 wrap around) counts as 1, and the arrival says what is
++// missing.
++int seq_step(uint8_t from, uint8_t to) {
++    const int d = (to - from) & 0x3f;
++    return d >= 1 && d <= MicTrack::kMaxLost + 1 ? d : 1;
++}
++
++}  // namespace
++
++void MicTrack::feed(const uint8_t* data, size_t len, uint64_t rx_us) {
++    if (!data || len < 8 + 3 || data[1] != 0x10 || data[2] != 3) {
++        static std::atomic<int> bad{0};
++        if (bad < 3 && ++bad <= 3)
++            printf("DVR: audio packet not taken (len %zu, head %02x %02x %02x)\n", len,
++                   data && len > 0 ? data[0] : 0, data && len > 1 ? data[1] : 0, data && len > 2 ? data[2] : 0);
++        return;
++    }
++    Raw r;
++    r.rx = rx_us ? rx_us : rec_now_us();
++    r.seq = data[3] & 0x3f;
++    r.bytes = uint8_t(std::min(len - 8, sizeof r.data));
++    std::memcpy(r.data, data + 8, r.bytes);
++    std::lock_guard<std::mutex> l(m_);
++    // Full: the recorder writes no pictures (a paused screen, a stream that
++    // has not started), and what comes meanwhile has no place in the file.
++    if (queue_.size() >= kMaxQueued) { dropped_++; return; }
++    queue_.push_back(r);
++}
++
++void MicTrack::begin(CameraTrack& track) {
++    enc_ = std::make_unique<AacEncoder>();
++    pictures_.clear();
++    started_ = dropping_ = false;
++    head_ = waiting_ = frames_in_ = 0;
++    runs_.clear();
++    packets_ = silence_ = left_out_ = 0;
++    if (!enc_->ok()) {
++        printf("DVR: no AAC encoder - recording without audio\n");
++        enc_.reset();
++        track.clear_audio();
++        return;
++    }
++    track.set_audio(AacEncoder::kSampleRate, AacEncoder::kChannels,
++                    std::vector<uint8_t>(AacEncoder::kDsi, AacEncoder::kDsi + sizeof AacEncoder::kDsi), kFrame);
++    if (kPrimingSilence) {
++        runs_.push_back({kPrimingSilence, {}, 0});
++        waiting_ = kPrimingSilence;
++    }
++}
++
++void MicTrack::finish(CameraTrack& track) {
++    run(track, true);
++    if (!enc_) return;
++    uint64_t dropped;
++    { std::lock_guard<std::mutex> l(m_); dropped = dropped_; }
++    printf("DVR: audio: %llu packets in %.1f s, %.1f s of silence put in, %.1f s left out, %llu packets dropped\n",
++           (unsigned long long)packets_, double(head_) / AacEncoder::kSampleRate,
++           double(silence_) / AacEncoder::kSampleRate, double(left_out_) / AacEncoder::kSampleRate,
++           (unsigned long long)dropped);
++    enc_.reset();
++}
++
++void MicTrack::run(CameraTrack& track, bool final) {
++    take_queue();
++    if (!enc_ || !track.is_open() || track.audio_track() < 0) {
++        pending_.clear();
++        return;
++    }
++    // The picture just written, for the timeline. Several with one arrival
++    // (a screen recording filling missed slots): the last of them.
++    if (const uint64_t us = track.last_picture_us()) {
++        const int64_t at = samples_of_ticks(track.last_picture_ticks());
++        if (pictures_.empty() || us > pictures_.back().us) pictures_.push_back({us, at});
++        else pictures_.back().at = std::max(pictures_.back().at, at);
++    }
++    if (pictures_.empty()) return;   // the audio starts with the file's first picture
++    const int64_t video_end = samples_of_ticks(track.ticks());
++    while (!pending_.empty() && place_next(video_end, final)) {}
++    // The pictures that no packet needs any more.
++    uint64_t keep = pictures_.back().us - std::min(pictures_.back().us, kLookahead);
++    if (!pending_.empty()) keep = std::min(keep, pending_.front().rx);
++    while (pictures_.size() > 1 && pictures_.front().us < keep) pictures_.pop_front();
++    encode(track, video_end, final);
++}
++
++// The queue, decoded in the order it came: the decoder follows the encoder's
++// state, so also the packets that end up left out go through it. After a loss
++// that state is lost, and it finds it sooner from the start than from where
++// it was.
++void MicTrack::take_queue() {
++    std::deque<Raw> in;
++    { std::lock_guard<std::mutex> l(m_); in.swap(queue_); }
++    for (const Raw& r : in) {
++        if (last_rx_) {
++            const int d = (r.seq - last_seq_) & 0x3f;
++            if (!d && r.rx < last_rx_ + 1000000) continue;   // sent twice (64 on it would be 4 s later)
++            if (d != 1) g726_.reset();
++        }
++        last_rx_ = r.rx;
++        last_seq_ = r.seq;
++        Packet p{r.rx, r.seq, std::vector<int16_t>(size_t(r.bytes) * 8 / 3)};
++        g726_.decode(r.data, r.bytes, p.pcm.data());
++        pending_.push_back(std::move(p));
++    }
++}
++
++// Where the timeline was at rx is samples_of_us(rx) + offset, by the pictures
++// from the first after rx on, for kLookahead: the one that came with the
++// least delay (max). Not by any before it, which know nothing of a pause that
++// began after them. false: those pictures are not all in yet.
++bool MicTrack::arrival_place(uint64_t rx, bool final, int64_t& offset) const {
++    auto it = std::find_if(pictures_.begin(), pictures_.end(), [&](const Picture& p) { return p.us >= rx; });
++    if (!final && (it == pictures_.end() || pictures_.back().us < it->us + kLookahead)) return false;
++    if (it == pictures_.end()) it = pictures_.begin();   // the file's last moment: the pictures there are
++    const uint64_t until = it->us + kLookahead;
++    offset = INT64_MIN;
++    for (; it != pictures_.end() && it->us <= until; ++it)
++        offset = std::max(offset, it->at - samples_of_us(int64_t(it->us)));
++    return true;
++}
++
++// The oldest pending packet onto the timeline. false: it has to wait - for
++// more pictures, or (final) for the recording's next file.
++bool MicTrack::place_next(int64_t video_end, bool final) {
++    const Packet& p = pending_.front();
++    int64_t offset = 0;
++    if (!arrival_place(p.rx, final, offset)) return false;
++    // How far the audio is behind its place (< 0: ahead of it) with this
++    // packet appended; of the packets of the next kLookahead the least, as
++    // one that came late has the next ones close behind it.
++    int64_t error = INT64_MAX, end = head_;
++    const Packet* prev = nullptr;
++    for (const Packet& q : pending_) {
++        if (q.rx > p.rx + kLookahead) break;
++        if (prev) end += int64_t(seq_step(prev->seq, q.seq) - 1) * kPacketSamples;
++        end += int64_t(q.pcm.size());
++        error = std::min(error, samples_of_us(int64_t(q.rx)) + offset - end);
++        prev = &q;
++    }
++    if (final && head_ + error >= video_end) return false;   // past this file
++
++    int64_t cut = 0;               // samples off the packet's front
++    if (!started_) {
++        if (error > 0) put_silence(error);
++        else cut = -error;
++    } else {
++        // The lost ones, unless the arrival speaks against it: packets left
++        // out by a full queue make steps of any size.
++        const int64_t lost = int64_t(seq_step(seq_, p.seq) - 1) * kPacketSamples;
++        if (lost && error >= lost - kMaxError) {
++            put_silence(lost);
++            error -= lost;
++        }
++        // (Moved, it goes to its place exactly.)
++        const int64_t most = dropping_ ? 0 : kMaxError;
++        if (error > most) put_silence(error);
++        else if (error < -most) cut = -error;
++    }
++    seq_ = p.seq;
++    const int64_t n = int64_t(p.pcm.size());
++    if (cut >= n) {
++        // (Before the first packet that has a place, nothing is started: the
++        // next one is placed by its own arrival.)
++        dropping_ = started_;
++        if (started_) left_out_ += n;
++        pending_.pop_front();
++        return true;
++    }
++    if (started_) left_out_ += cut;
++    dropping_ = false;
++    started_ = true;
++    packets_++;
++    put(p.pcm.data() + cut, size_t(n - cut));
++    // A packet across the end of the file is in the next one too, which cuts
++    // off what this one has.
++    if (final && head_ > video_end) return false;
++    pending_.pop_front();
++    return true;
++}
++
++void MicTrack::put(const int16_t* pcm, size_t n) {
++    if (!n) return;
++    runs_.push_back({0, std::vector<int16_t>(pcm, pcm + n), 0});
++    waiting_ += n;
++    head_ += n;
++}
++
++void MicTrack::put_silence(int64_t n) {
++    if (n <= 0) return;
++    runs_.push_back({n, {}, 0});
++    waiting_ += n;
++    head_ += n;
++    silence_ += n;
++}
++
++// Whole AAC frames out of what is placed, none past the video's end yet;
++// final: to the end of the audio or of the video, the last frame filled up
++// with silence.
++void MicTrack::encode(CameraTrack& track, int64_t video_end, bool final) {
++    const int64_t end = std::min(head_, video_end);
++    const int64_t frames = kPrimingFrames + (final ? (end + kFrame - 1) / kFrame : end / kFrame);
++    std::vector<uint8_t> aac;
++    if (final && end <= 0) return;
++    for (int n = 0; frames_in_ < frames && (final || (waiting_ >= kFrame && n < kFramesAPicture)); n++) {
++        int16_t pcm[kFrame] = {};
++        for (int at = 0; at < kFrame && !runs_.empty();) {
++            Run& r = runs_.front();
++            const int64_t left = r.silence ? r.silence : int64_t(r.pcm.size() - r.used);
++            const int take = int(std::min<int64_t>(left, kFrame - at));
++            if (r.silence) r.silence -= take;
++            else {
++                std::memcpy(pcm + at, r.pcm.data() + r.used, size_t(take) * sizeof(int16_t));
++                r.used += size_t(take);
++            }
++            at += take;
++            waiting_ -= take;
++            if (take == left) runs_.pop_front();
++        }
++        const bool priming = frames_in_++ < kPrimingFrames;
++        int status = MP4E_STATUS_OK;
++        const bool ok = enc_->encode(pcm, aac);
++        if (ok && !priming) status = track.write_audio(aac.data(), aac.size(), kFrame);
++        if (!ok || status != MP4E_STATUS_OK) {
++            // A frame missing would put all after it out of step.
++            printf("DVR: %s - the file's audio ends here\n",
++                   ok ? "the muxer refused an audio frame" : "AAC encode failed");
++            enc_.reset();
++            runs_.clear();
++            return;
++        }
++    }
++}
++
++}  // namespace dvr
+diff --git a/dvr/mic_track.hpp b/dvr/mic_track.hpp
+new file mode 100644
+index 0000000..374659d
+--- /dev/null
++++ b/dvr/mic_track.hpp
+@@ -0,0 +1,105 @@
++#pragma once
++// The air unit's microphone in a recording made by the VRX Pro's recorder
++// (dvr.hpp's DVR, camera and screen recordings alike): its packets taken from
++// the radio's thread, and on the recorder's own thread decoded (g726.hpp),
++// placed on the file's timeline, encoded (aac_encoder.hpp) and written as the
++// CameraTrack's audio track.
++//
++// A packet: [0] type, [1] 0x10, [2] fmt (3 only), [3] seq & 0x3f, [4..7]
++// pts_ms LE, then 192 bytes of G.726LE - 512 samples, 64 ms, 8 kHz mono.
++//
++// Where a packet goes. Both kinds of recording stamp their pictures with
++// their arrival here (rec_now_us()), and a packet has one too: it ends where
++// the video's timeline was when it arrived, so it starts 64 ms before. The
++// air unit's own clock is not used - a screen recording's pictures have none
++// of it. An arrival is only good to the link's jitter, so:
++//   - the first packet of a file is placed by it: silence before it, or its
++//     head cut off, for the audio to start with the file, at 0;
++//   - after that the packets go one after the other as they were sent, with
++//     silence for the few that the sequence numbers say were lost;
++//   - and only audio more than kMaxError from its place is moved there:
++//     silence put in, or packets left out where it is ahead. That is what a
++//     paused screen recording makes: its timeline stops while the microphone
++//     goes on.
++// Late packets and pictures catch up in a burst, and in that moment look like
++// a loss or a stopped timeline. So a packet waits until the pictures of
++// kLookahead after it are in the file, and the best of them (and of the
++// packets after it) say where it belongs: a burst is over by then.
++//
++// The audio never decides anything for the video: a muxer or an encoder that
++// refuses it ends the file's audio, not the recording.
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <memory>
++#include <mutex>
++#include <vector>
++
++#include "dvr/aac_encoder.hpp"
++#include "dvr/g726.hpp"
++
++namespace dvr {
++
++class CameraTrack;
++
++class MicTrack {
++public:
++    static constexpr int kPacketSamples = 512;
++    static constexpr size_t kMaxQueued = 300;          // packets, 19 s
++    static constexpr uint64_t kLookahead = 500000;     // us
++    static constexpr int kMaxError = AacEncoder::kSampleRate / 5;   // 200 ms
++    static constexpr int kMaxLost = 8;                 // packets a sequence gap is believed for
++
++    // One packet, from the radio's thread: copied into the queue, or dropped
++    // if that is full or the packet is not one of these. rx_us: when it
++    // arrived (rec_now_us(); 0: now).
++    void feed(const uint8_t* data, size_t len, uint64_t rx_us = 0);
++
++    // The rest on the recorder's thread, for each file of the recording:
++    // begin() before CameraTrack::open (the audio track set, or cleared
++    // without an encoder), pump() after its pictures, finish() before
++    // CameraTrack::close. Packets past the end of the file stay queued for
++    // the recording's next one.
++    void begin(CameraTrack& track);
++    void pump(CameraTrack& track) { run(track, false); }
++    void finish(CameraTrack& track);
++
++private:
++    struct Raw { uint64_t rx; uint8_t seq; uint8_t bytes; uint8_t data[kPacketSamples * 3 / 8]; };
++    struct Packet { uint64_t rx; uint8_t seq; std::vector<int16_t> pcm; };
++    struct Picture { uint64_t us; int64_t at; };       // its arrival, and its place in the file in samples
++
++    void run(CameraTrack& track, bool final);
++    void take_queue();
++    bool place_next(int64_t video_end, bool final);
++    bool arrival_place(uint64_t rx, bool final, int64_t& offset) const;
++    void encode(CameraTrack& track, int64_t video_end, bool final);
++    void put(const int16_t* pcm, size_t n);
++    void put_silence(int64_t n);
++
++    std::mutex m_;                 // queue_ and dropped_, held for a copy or a swap
++    std::deque<Raw> queue_;
++    uint64_t dropped_ = 0;
++
++    // The recorder's thread's. Of the whole recording:
++    G726Decoder24k g726_;
++    uint64_t last_rx_ = 0;         // the last packet decoded: its arrival (0: none yet)
++    uint8_t last_seq_ = 0;         //   and its number
++    std::deque<Packet> pending_;   // decoded, waiting for the pictures after them
++    // Of the open file; positions are in samples from its start.
++    std::unique_ptr<AacEncoder> enc_;   // null: no audio track, or given up
++    std::deque<Picture> pictures_;
++    bool started_ = false;         // a packet has been placed
++    bool dropping_ = false;        // ahead: packets left out until it is not
++    uint8_t seq_ = 0;              // the last packet's placed or left out
++    int64_t head_ = 0;             // the end of the audio placed so far
++    // Placed and not yet encoded: silence (counted, not stored: a microphone
++    // switched on an hour into a file) or samples, in turn.
++    struct Run { int64_t silence; std::vector<int16_t> pcm; size_t used; };
++    std::deque<Run> runs_;
++    int64_t waiting_ = 0;          // samples in runs_
++    int64_t frames_in_ = 0;        // AAC frames encoded, the priming ones too
++    uint64_t packets_ = 0, silence_ = 0, left_out_ = 0;   // placed, samples padded, samples left out
++};
++
++}  // namespace dvr
+diff --git a/tools/test/mic_track_test.cpp b/tools/test/mic_track_test.cpp
+new file mode 100644
+index 0000000..2bc871b
+--- /dev/null
++++ b/tools/test/mic_track_test.cpp
+@@ -0,0 +1,689 @@
++// The air unit's microphone in a recording (dvr/mic_track.hpp): where its
++// packets end up on the file's timeline. Recordings of a synthetic microphone
++// are made on a clock of the test's own - pictures and packets at the
++// arrivals each case gives them - then decoded as a player does, and what is
++// heard at a moment of the file compared with what the microphone heard when
++// that moment's picture arrived. Then the same through the DVR itself, on the
++// real clock. Without vo-aacenc in the build there is no audio track, and
++// that is what is checked.
++//   ctest -R mic_track_test (cmake -DKESTREL_TESTS=ON)
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <map>
++#include <pthread.h>
++#include <string>
++#include <thread>
++#include <unistd.h>
++#include <vector>
++
++#include "base/settings.hpp"
++#include "dvr/aac_encoder.hpp"
++#include "dvr/dvr.hpp"
++#include "dvr/dvr_recover.hpp"
++#include "dvr/g726.hpp"
++#include "dvr/mic_track.hpp"
++#include "recording_fixture.hpp"
++
++static int fails;
++static const char* now_testing = "";
++#define CHECK(c) do { if (!(c)) { fails++; std::printf("FAIL %s, line %d: %s\n", now_testing, __LINE__, #c); } } while (0)
++
++namespace {
++
++using dvr::AacEncoder;
++using dvr::CameraTrack;
++using dvr::MicTrack;
++
++std::string dir;
++
++// What the microphone hears at t (seconds on the air unit's clock): a tone of
++// another pitch every 40 ms, in no pattern, so a stretch of it is found at
++// one place only.
++double mic(double t) {
++    if (t < 0) return 0;
++    const unsigned slot = unsigned(t / 0.04);
++    unsigned h = slot * 2654435761u;
++    h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;
++    const double in = t - slot * 0.04;
++    return 9000 * std::sin(2 * M_PI * (400 + h % 1800) * in) * std::sin(M_PI * in / 0.04);
++}
++
++// Its packets: packet k is the 64 ms from k * 64 ms on. Encoded with the
++// decoder itself, each sample the code that comes nearest.
++const std::vector<uint8_t>& packet(int k) {
++    static std::vector<std::vector<uint8_t>> made;
++    static dvr::G726Decoder24k state;
++    while (int(made.size()) <= k) {
++        const int n = int(made.size());
++        const uint32_t pts = uint32_t(n) * 64;
++        std::vector<uint8_t> p = {6, 0x10, 3, uint8_t(n & 0x3f), uint8_t(pts), uint8_t(pts >> 8), uint8_t(pts >> 16), uint8_t(pts >> 24)};
++        p.resize(200);
++        for (int i = 0; i < 512; i++) {
++            const int want = int(mic((n * 512 + i) / 8000.0));
++            int best = 0, off = INT32_MAX;
++            for (int c = 0; c < 8; c++) {
++                dvr::G726Decoder24k d = state;
++                const int e = std::abs(int(d.decode_code(unsigned(c))) - want);
++                if (e < off) { off = e; best = c; }
++            }
++            state.decode_code(unsigned(best));
++            for (int b = 0; b < 3; b++)
++                if (best >> b & 1) p[8 + (i * 3 + b) / 8] |= uint8_t(1u << ((i * 3 + b) % 8));
++        }
++        made.push_back(p);
++    }
++    return made[size_t(k)];
++}
++
++// A recording as a player has it.
++struct File {
++    bool ok = false;
++    int tracks = 0, video = 0, audio = 0;  // tracks; pictures; AAC frames
++    double video_s = 0, audio_s = 0;       // the tracks' lengths
++    double audio_from = 0;
++    std::vector<int16_t> pcm;
++    double loud(double from, double to) const {
++        double s = 0;
++        const int a = std::max(0, int(from * 8000)), b = std::min(int(pcm.size()), int(to * 8000));
++        for (int i = a; i < b; i++) s += double(pcm[size_t(i)]) * pcm[size_t(i)];
++        return b > a ? std::sqrt(s / (b - a)) : 0;
++    }
++    // How much later than it should what the microphone heard at `heard` is in
++    // the file at `at` (ms; looked for within 400 ms, over 160 ms of sound).
++    // 9999: it is not there.
++    double late_ms(double at, double heard) const {
++        std::vector<double> ref(1280);
++        double a = 0;
++        for (int i = 0; i < 1280; i++) { ref[size_t(i)] = mic(heard + i / 8000.0); a += ref[size_t(i)] * ref[size_t(i)]; }
++        double best = 0;
++        int lag = 0;
++        for (int l = -3200; l <= 3200; l++) {
++            const int from = int(at * 8000) + l;
++            if (from < 0 || from + 1280 > int(pcm.size())) continue;
++            double c = 0, b = 0;
++            for (int i = 0; i < 1280; i++) { const double y = pcm[size_t(from + i)]; c += ref[size_t(i)] * y; b += y * y; }
++            c /= std::sqrt(a * b + 1);
++            if (c > best) { best = c; lag = l; }
++        }
++        return best > 0.6 ? lag / 8.0 : 9999;
++    }
++};
++
++File play(const std::string& path) {
++    File f;
++    AVFormatContext* c = nullptr;
++    if (avformat_open_input(&c, path.c_str(), nullptr, nullptr) < 0) return f;
++    f.ok = avformat_find_stream_info(c, nullptr) >= 0;
++    f.tracks = int(c->nb_streams);
++    AVCodecContext* dec = nullptr;
++    int audio = -1;
++    for (unsigned i = 0; i < c->nb_streams; i++) {
++        AVStream* s = c->streams[i];
++        const double len = double(s->duration) * av_q2d(s->time_base);
++        if (s->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) { f.video = int(s->nb_frames); f.video_s = len; }
++        if (s->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
++        CHECK(s->codecpar->codec_id == AV_CODEC_ID_AAC && s->codecpar->sample_rate == 8000);
++        audio = int(i);
++        f.audio = int(s->nb_frames);
++        f.audio_s = len;
++        f.audio_from = double(s->start_time) * av_q2d(s->time_base);
++        const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
++        dec = avcodec_alloc_context3(codec);
++        avcodec_parameters_to_context(dec, s->codecpar);
++        if (avcodec_open2(dec, codec, nullptr) < 0) f.ok = false;
++    }
++    AVPacket* p = av_packet_alloc();
++    AVFrame* fr = av_frame_alloc();
++    while (dec && f.ok && av_read_frame(c, p) >= 0) {
++        if (p->stream_index == audio) {
++            if (!(p->flags & AV_PKT_FLAG_KEY) || avcodec_send_packet(dec, p) < 0) f.ok = false;
++            while (avcodec_receive_frame(dec, fr) >= 0) {
++                CHECK(fr->format == AV_SAMPLE_FMT_FLTP);
++                const float* s = reinterpret_cast<const float*>(fr->data[0]);
++                for (int i = 0; i < fr->nb_samples; i++) f.pcm.push_back(int16_t(std::clamp(s[i] * 32768.f, -32768.f, 32767.f)));
++            }
++        }
++        av_packet_unref(p);
++    }
++    av_frame_free(&fr);
++    av_packet_free(&p);
++    avcodec_free_context(&dec);
++    avformat_close_input(&c);
++    return f;
++}
++
++// The microphone's start on this machine's clock; packet k arrives when its
++// 64 ms are over.
++constexpr double kMicOn = 100.0;
++
++// A recording made at given moments: what happens when, played in order.
++struct Session {
++    MicTrack mic;
++    CameraTrack track{true, 60};
++    std::vector<std::string> files;
++    FILE* f = nullptr;
++    std::unique_ptr<DvrWriter> writer;
++    std::multimap<double, std::function<void()>> events;
++    size_t frame = 0;
++    bool fragmented = true;
++
++    void open() {
++        files.push_back(dir + "/" + std::to_string(files.size()) + now_testing[0] + ".mp4");
++        f = std::fopen(files.back().c_str(), "w");
++        writer = std::make_unique<DvrWriter>(fileno(f), "", "", [](const char*) {});
++        mic.begin(track);
++        CHECK(track.open(writer.get(), 64, 64, fragmented));
++        CHECK((track.audio_track() >= 0) == AacEncoder().ok());
++        for (const auto& ps : recording_ps) track.params().seen(ps.data(), ps.size());
++        CHECK(track.write_sets());
++        frame = 0;
++    }
++    void close() {
++        mic.finish(track);
++        track.close();
++        CHECK(writer->finish());
++        writer.reset();
++        std::fclose(f);
++    }
++    // Pictures arriving from `from` to `to`, d seconds of the file each.
++    void pictures(double from, double to, double fps = 60, double d = 1 / 60.0) {
++        for (int i = 0; from + i / fps < to - 1e-9; i++) picture(from + i / fps, d);
++    }
++    void picture(double at, double d = 1 / 60.0) {
++        events.emplace(at, [=] {
++            const auto& p = recording_frames[frame++ % recording_frames.size()];
++            CHECK(track.write_picture(p.data(), p.size(), int(d * 90000 + 0.5), uint64_t(at * 1e6)) == MP4E_STATUS_OK);
++            mic.pump(track);
++        });
++    }
++    // Packets `from` up to `to`, late by what late says (s).
++    void packets(int from, int to, std::function<double(int)> late = nullptr) {
++        for (int k = from; k < to; k++) {
++            const double at = kMicOn + (k + 1) * 0.064 + (late ? late(k) : 0);
++            events.emplace(at, [=] { mic.feed(packet(k).data(), packet(k).size(), uint64_t(at * 1e6)); });
++        }
++    }
++    void split(double at) { events.emplace(at, [=] { close(); open(); }); }
++    // All of it, and the file as played.
++    File run() {
++        open();
++        for (auto& e : events) e.second();
++        close();
++        return play(files.back());
++    }
++};
++
++// The audio in step with the pictures from `from` to `to` of the file, the
++// first picture having arrived at `first` - where it is loud, and in step
++// within ms.
++void in_step(const File& f, double from, double to, double first, double ms, int line) {
++    for (double t = from; t + 0.16 <= to; t += 0.16) {
++        const double late = f.late_ms(t, first + t - kMicOn);
++        if (std::fabs(late) <= ms) continue;
++        fails++;
++        std::printf("FAIL %s, line %d: at %.2f s of the file the audio is %.1f ms late\n", now_testing, line, t, late);
++        return;
++    }
++}
++#define IN_STEP(f, from, to, first, ms) in_step(f, from, to, first, ms, __LINE__)
++// The audio track reaches the video's end, and past it by an AAC frame at most.
++#define ENDS_WITH_VIDEO(f) CHECK((f).audio_s > (f).video_s - 0.13 && (f).audio_s < (f).video_s + 0.128 + 0.001 && (f).audio_from == 0)
++
++// The encoder's delay as AacEncoder has it, measured in a file.
++void encoder_delay() {
++    now_testing = "encoder delay";
++    const std::string path = dir + "/delay.mp4";
++    FILE* f = std::fopen(path.c_str(), "w");
++    DvrWriter w(fileno(f), "", "", [](const char*) {});
++    CameraTrack t(true, 60);
++    t.set_audio(8000, 1, {AacEncoder::kDsi[0], AacEncoder::kDsi[1]}, AacEncoder::kFrameSamples);
++    CHECK(t.open(&w, 64, 64, true));
++    for (const auto& ps : recording_ps) t.params().seen(ps.data(), ps.size());
++    CHECK(t.write_sets());
++    CHECK(t.write_picture(recording_frames[0].data(), recording_frames[0].size(), 90000 * 4) == MP4E_STATUS_OK);
++    AacEncoder enc;
++    for (int k = 0; k < 32; k++) {
++        int16_t pcm[1024];
++        for (int i = 0; i < 1024; i++) pcm[i] = int16_t(mic((k * 1024 + i) / 8000.0));
++        std::vector<uint8_t> aac;
++        CHECK(enc.encode(pcm, aac));
++        CHECK(t.write_audio(aac.data(), aac.size(), 1024) == MP4E_STATUS_OK);
++    }
++    t.close();
++    CHECK(w.finish());
++    std::fclose(f);
++    const double late = play(path).late_ms(1, 1);
++    std::printf("vo-aacenc's delay: %.0f samples, %.1f ms\n", late * 8, late);
++    CHECK(late * 8 == AacEncoder::kDelaySamples);
++}
++
++void straight() {
++    now_testing = "straight";
++    for (int fragmented = 0; fragmented < 2; fragmented++) {
++        // The microphone on a second before the first picture: its first second cut off.
++        Session s;
++        s.fragmented = fragmented;
++        s.packets(0, 110);
++        s.pictures(101.01, 107.01);
++        const File f = s.run();
++        CHECK(f.ok && f.tracks == 2 && f.video == 360);
++        ENDS_WITH_VIDEO(f);
++        IN_STEP(f, 0.13, 5.9, 101.01, 5);
++        CHECK(f.loud(0, 0.1) > 1000);   // from the start of the file
++    }
++    // Next to nothing: one picture, and less than a second.
++    {
++        Session s;
++        s.packets(0, 20);
++        s.picture(100.5);
++        const File f = s.run();
++        CHECK(f.ok && f.video == 1 && f.audio == 1);
++    }
++    {
++        Session s;
++        s.packets(0, 20);
++        s.pictures(100.3, 100.7);
++        const File f = s.run();
++        CHECK(f.ok && f.video == 24);
++        ENDS_WITH_VIDEO(f);
++        IN_STEP(f, 0.13, 0.4, 100.3, 5);
++    }
++}
++
++void late_start() {
++    now_testing = "a microphone that starts late";
++    Session s;
++    s.packets(50, 110);          // from 103.2
++    s.pictures(100, 106);
++    const File f = s.run();
++    ENDS_WITH_VIDEO(f);
++    CHECK(f.loud(0.0, 3.15) < 30);
++    IN_STEP(f, 3.3, 5.9, 100, 5);
++    // Ten minutes late: the silence is counted, not stored.
++    now_testing = "a microphone ten minutes late";
++    Session l;
++    l.pictures(100, 700, 5, 0.2);
++    l.packets(9300, 9380);       // from 695.2 to 700.3
++    const File g = l.run();
++    ENDS_WITH_VIDEO(g);
++    CHECK(g.loud(0.0, 595.1) < 30);
++    IN_STEP(g, 595.4, 599.8, 100, 5);
++}
++
++void silent() {
++    now_testing = "no packets";
++    Session s;
++    s.pictures(100, 102);
++    const File f = s.run();
++    CHECK(f.ok && f.tracks == 1 && f.video == 120);
++    now_testing = "no pictures";
++    Session n;
++    n.packets(0, 30);
++    n.open();
++    for (auto& e : n.events) { e.second(); n.mic.pump(n.track); }
++    n.close();
++    now_testing = "the microphone stops";
++    Session t;
++    t.packets(0, 30);
++    t.pictures(100, 106);
++    const File g = t.run();
++    CHECK(g.audio_s > 1.9 && g.audio_s < 2.06);   // and the track with it
++    IN_STEP(g, 0.13, 1.85, 100, 5);
++}
++
++void losses() {
++    now_testing = "3 packets lost";
++    {
++        Session s;
++        s.packets(0, 40);
++        s.packets(43, 110);
++        s.pictures(100, 106);
++        const File f = s.run();
++        ENDS_WITH_VIDEO(f);
++        IN_STEP(f, 0.13, 2.5, 100, 5);
++        CHECK(f.loud(2.60, 2.72) < 300);
++        IN_STEP(f, 2.85, 5.9, 100, 5);
++    }
++    now_testing = "50 packets lost";      // more than the sequence number tells: by the arrival
++    {
++        Session s;
++        s.packets(0, 40);
++        s.packets(90, 160);
++        s.pictures(100, 109);
++        const File f = s.run();
++        ENDS_WITH_VIDEO(f);
++        IN_STEP(f, 0.13, 2.5, 100, 5);
++        CHECK(f.loud(2.65, 5.7) < 30);
++        IN_STEP(f, 5.85, 8.9, 100, 5);
++    }
++    now_testing = "a packet sent twice";
++    {
++        Session s;
++        s.packets(0, 40);
++        s.packets(39, 90);
++        s.pictures(100, 105);
++        const File f = s.run();
++        IN_STEP(f, 0.13, 4.9, 100, 5);
++    }
++    now_testing = "one packet lost at a time";   // whatever is lost, no drift
++    {
++        Session s;
++        for (int k = 0; k < 160; k += 5) s.packets(k, k + 4);
++        s.pictures(100, 110);
++        const File f = s.run();
++        // (Not the first packet after each: the decoder is finding its state again.)
++        for (double t = 0.4; t < 9.5; t += 0.32) CHECK(std::fabs(f.late_ms(t, t)) < 5);
++    }
++}
++
++void jitter() {
++    // The link stands for 300 ms, now and then, and what it held comes at
++    // once: nothing was lost, so nothing is put in and nothing left out.
++    const auto stall = [](double at) {
++        for (double from : {101.0, 103.2, 104.0})
++            if (at > from && at < from + 0.3) return from + 0.3 - at;
++        return 0.0;
++    };
++    // (And a few ms more or less at all times; in the order they were sent.)
++    const auto late = [&](int k) {
++        const double s = stall(kMicOn + (k + 1) * 0.064);
++        return s > 0 ? s : 0.01 * (k * 7 % 5);
++    };
++    now_testing = "packets in bursts";
++    {
++        Session s;
++        s.packets(0, 110, late);
++        s.pictures(100, 106);
++        const File f = s.run();
++        ENDS_WITH_VIDEO(f);
++        IN_STEP(f, 0.13, 5.9, 100, 25);
++    }
++    now_testing = "packets and pictures in bursts";
++    {
++        Session s;
++        s.packets(0, 110, late);
++        for (int i = 0; i < 360; i++) { const double at = 100 + i / 60.0; s.picture(at + stall(at)); }
++        const File f = s.run();
++        ENDS_WITH_VIDEO(f);
++        IN_STEP(f, 0.13, 5.9, 100, 25);
++    }
++    now_testing = "a screen recording's missed slots";   // written at once when the next one comes
++    {
++        Session s;
++        s.packets(0, 110);
++        for (int i = 0; i < 360; i++) {
++            const int in_gap = i % 100;
++            s.picture(100 + (in_gap < 24 ? i - in_gap + 24 : i) / 60.0);
++        }
++        const File f = s.run();
++        ENDS_WITH_VIDEO(f);
++        IN_STEP(f, 0.13, 5.9, 100, 5);
++    }
++}
++
++void paused() {
++    // The timeline stops at 102 and goes on after `gap` seconds.
++    for (double gap : {0.4, 0.7, 10.0, 60.0}) {
++        now_testing = "a paused screen recording";
++        Session s;
++        s.packets(0, int((gap + 6.5) / 0.064));
++        s.pictures(100, 102);
++        s.pictures(102 + gap, 106 + gap);
++        const File f = s.run();
++        CHECK(f.video == 360);
++        ENDS_WITH_VIDEO(f);
++        IN_STEP(f, 0.13, 1.95, 100, 5);
++        IN_STEP(f, 2.1, 5.9, 100 + gap, 5);   // in step again at once
++    }
++    // Shorter than kMaxError it goes unnoticed, and stays within it.
++    {
++        now_testing = "a short pause";
++        Session s;
++        s.packets(0, 110);
++        s.pictures(100, 102);
++        s.pictures(102.15, 106.15);
++        const File f = s.run();
++        ENDS_WITH_VIDEO(f);
++        IN_STEP(f, 2.4, 5.9, 100.15, 200);
++    }
++    // The stream stands for 5 s, its last picture stretched to 1 s at most.
++    {
++        now_testing = "a stream that stood";
++        Session s;
++        s.packets(0, 190);
++        s.pictures(100, 102);
++        s.picture(102, 1);
++        s.pictures(107, 111);
++        const File f = s.run();
++        ENDS_WITH_VIDEO(f);
++        IN_STEP(f, 0.13, 1.9, 100, 5);
++        IN_STEP(f, 2.1, 6.9, 104, 5);   // under the picture that stands: the last second before the next
++    }
++    // Stopped while paused: nothing of the pause.
++    {
++        now_testing = "stopped while paused";
++        Session s;
++        s.packets(0, 200);
++        s.pictures(100, 102);
++        const File f = s.run();
++        ENDS_WITH_VIDEO(f);
++        IN_STEP(f, 0.13, 1.9, 100, 5);
++    }
++}
++
++void drift() {
++    // A 118.7 Hz screen's file is stamped 60 fps: it plays 1.1% faster than
++    // the microphone recorded.
++    now_testing = "drift";
++    Session s;
++    s.packets(0, 1000);
++    s.pictures(100, 160, 59.35);
++    const File f = s.run();
++    ENDS_WITH_VIDEO(f);
++    double worst = 0;
++    int lost = 0, n = 0;
++    for (double t = 0.2; t < f.video_s - 0.2; t += 0.5, n++) {
++        const double late = f.late_ms(t, t * 60 / 59.35);
++        if (late > 5000) lost++;                      // (at a correction)
++        else worst = std::max(worst, std::fabs(late));
++    }
++    CHECK(worst < 215);
++    CHECK(lost <= 6 && n > 100);
++}
++
++void split() {
++    now_testing = "split";
++    for (double gap : {0.0, 1.5}) {
++        Session s;
++        s.packets(0, 180);
++        s.pictures(100, 103);
++        s.split(103 + gap - 0.001);
++        s.pictures(103 + gap, 106 + gap);
++        s.split(106 + gap - 0.001);
++        s.pictures(106 + gap, 109 + gap);
++        const File last = s.run();
++        CHECK(s.files.size() == 3);
++        const File first = play(s.files[0]), second = play(s.files[1]);
++        double at = 100;
++        for (const File* f : {&first, &second, &last}) {
++            CHECK(f->ok && f->video == 180 && f->tracks == 2);
++            ENDS_WITH_VIDEO(*f);
++            IN_STEP(*f, 0.13, 2.8, at, 5);
++            CHECK(f->loud(0, 0.1) > 1000);
++            at += at == 100 ? 3 + gap : 3;
++        }
++    }
++}
++
++// Cut off by the power, then made plain at the next start: what was written
++// is in step, and up to about where the pictures that were out had got to.
++void power_cut() {
++    now_testing = "a power cut";
++    Session s;
++    s.packets(0, 110);
++    s.pictures(100.5, 106.5);
++    s.open();
++    for (auto& e : s.events) e.second();
++    CHECK(s.writer->finish());
++    const std::string cut = dir + "/cut.mp4";
++    CHECK(std::system(("cp " + s.files[0] + " " + cut).c_str()) == 0);
++    s.track.close();
++    std::fclose(s.f);
++    CHECK(dvr_finalize_fragmented(cut));
++    const File f = play(cut);
++    CHECK(f.ok && f.tracks == 2 && f.video >= 359);
++    CHECK(f.audio_s > 5 && f.audio_s < 6.13);
++    IN_STEP(f, 0.13, 5.0, 100.5, 5);
++}
++
++void garbage() {
++    now_testing = "packets of another kind";
++    Session s;
++    s.packets(0, 40);
++    s.pictures(100, 102);
++    s.events.emplace(100.5, [&] {
++        std::vector<uint8_t> p = packet(3);
++        p[2] = 2;
++        s.mic.feed(p.data(), p.size());
++        p[2] = 3; p[1] = 0;
++        s.mic.feed(p.data(), p.size());
++        s.mic.feed(p.data(), 0);
++        s.mic.feed(nullptr, 0);
++    });
++    const File f = s.run();
++    IN_STEP(f, 0.13, 1.9, 100, 5);
++}
++
++// The card refusing everything: the audio's failure is its own.
++void full_card() {
++    now_testing = "a full card";
++    MicTrack mic;
++    CameraTrack track(true, 60);
++    FILE* f = std::fopen("/dev/full", "w");
++    if (!f) return;
++    {
++        DvrWriter w(fileno(f), "", "", [](const char*) {});
++        mic.begin(track);
++        if (track.open(&w, 64, 64, true)) {
++            for (const auto& ps : recording_ps) track.params().seen(ps.data(), ps.size());
++            track.write_sets();
++            for (int i = 0; i < 300; i++) {
++                if (i % 4 == 0) mic.feed(packet(i / 4).data(), 200, uint64_t(1e8) + uint64_t(i) * 16667);
++                const auto& p = recording_frames[size_t(i) % recording_frames.size()];
++                track.write_picture(p.data(), p.size(), 1500, uint64_t(1e8) + uint64_t(i) * 16667);
++                mic.pump(track);
++                usleep(100);
++            }
++            mic.finish(track);
++        }
++        track.close();
++    }
++    std::fclose(f);
++}
++
++// Through the DVR, on the real clock: 2 s, a new camera mode, 1.5 s more.
++void through_dvr(bool audio) {
++    now_testing = audio ? "the DVR" : "the DVR, audio off";
++    Settings settings;
++    std::atomic<bool> stop{false};
++    const std::string first = dir + (audio ? "/dvr.mp4" : "/off.mp4");
++    std::vector<std::string> files{first};
++    DVR d(settings, first, VideoCodec::H265, 60, DvrFormat::FMP4, &stop, false, true, false);
++    d.set_split(first, [&](const std::string&, const std::string& n) { files.push_back(n); });
++    d.set_audio(audio);
++    CHECK(!d.audio_session());
++    CHECK(d.init(64, 64) == 0);
++    CHECK(d.audio_session() == (audio && AacEncoder().ok()));
++    pthread_t t;
++    pthread_create(&t, nullptr, DVR::run_dvr_thread, &d);
++    const auto put = [&](const std::vector<uint8_t>& p, uint64_t us) { d.enqueueDvrPacket(std::make_shared<std::vector<uint8_t>>(p), us); };
++    for (const auto& ps : recording_ps) put(ps, 1);
++    // The fixture's PPS with another id-0 content: a change under the pictures.
++    std::vector<uint8_t> changed = recording_ps.back();
++    changed.back() ^= 0x40;
++    const uint64_t t0 = dvr::rec_now_us();
++    int k = 0;
++    for (int i = 0; i < 210; i++) {
++        const uint64_t at = t0 + uint64_t(i) * 1000000 / 60;
++        while (dvr::rec_now_us() < at) {
++            if (dvr::rec_now_us() >= t0 + uint64_t(k + 1) * 64000) { d.feed_audio(packet(k).data(), 200); k++; }
++            usleep(500);
++        }
++        if (i == 120) put(changed, 5000000 + uint64_t(i) * 16667);
++        put(recording_frames[size_t(i) % recording_frames.size()], 5000000 + uint64_t(i) * 16667);
++    }
++    d.stop();
++    pthread_join(t, nullptr);
++    CHECK(files.size() == 2);
++    if (files.size() != 2) return;
++    double heard = kMicOn;
++    for (const std::string& path : files) {
++        const File f = play(path);
++        CHECK(f.ok && f.video == (path == files[0] ? 120 : 90));
++        if (audio && AacEncoder().ok()) {
++            CHECK(f.tracks == 2);
++            ENDS_WITH_VIDEO(f);
++            IN_STEP(f, 0.2, f.video_s - 0.2, heard, 60);   // (a busy machine's scheduling is in it)
++        } else CHECK(f.tracks == 1);
++        heard += f.video_s;
++    }
++}
++
++void not_for_audio() {
++    now_testing = "no audio in it";
++    Settings settings;
++    std::atomic<bool> stop{false};
++    DVR raw(settings, dir + "/raw.h265", VideoCodec::H265, 60, DvrFormat::RAW, &stop, false, true, false);
++    raw.set_audio(true);
++    CHECK(raw.init(64, 64) == 0 && !raw.audio_session());
++    raw.feed_audio(packet(0).data(), 200);
++    DVR web(settings, "", VideoCodec::H264, 60, DvrFormat::FMP4, &stop, true, false);
++    web.set_audio(true);
++    CHECK(!web.audio_session());
++    // With no recording, the recorder drops them.
++    DvrRecorder& r = DvrRecorder::instance();
++    r.set_audio_enabled(true);
++    CHECK(!r.audio_session());
++    r.feed_audio(packet(0).data(), 200);
++}
++
++}  // namespace
++
++int main() {
++    char tmpl[] = "/tmp/mic_track_test.XXXXXX";
++    dir = mkdtemp(tmpl);
++    av_log_set_level(AV_LOG_ERROR);
++    if (AacEncoder().ok()) {
++        encoder_delay();
++        straight();
++        late_start();
++        silent();
++        losses();
++        jitter();
++        paused();
++        drift();
++        split();
++        power_cut();
++        garbage();
++        full_card();
++    } else {
++        std::printf("no vo-aacenc in this build: only that recordings are without audio\n");
++        now_testing = "no encoder";
++        Session s;
++        s.packets(0, 40);
++        s.pictures(100, 102);
++        const File f = s.run();
++        CHECK(f.ok && f.tracks == 1 && f.video == 120);
++    }
++    through_dvr(true);
++    through_dvr(false);
++    not_for_audio();
++    if (!std::getenv("KEEP")) (void)!std::system(("rm -r " + dir).c_str());
++    std::printf("%s: %d failure(s)\n", fails ? "FAILED" : "ok", fails);
++    return fails ? 1 : 0;
++}
