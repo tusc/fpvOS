@@ -1,0 +1,403 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 21:18:40 +0000
+Subject: [PATCH] SYSTEM > Radio Sensor: the temperature next to the radio (VRX
+ Pro)
+
+An NTC next to the radio's front end hangs on its spare ADC. With the row ON
+it is read every 2 s while the digital link runs and shown under INFO, Radio
+Temperature. Read only: the fan does not follow it.
+
+Off by default, and then the radio is never asked: whether the reading costs
+the link anything is not known. The row starts and stops it on a live link, and
+the log says when, for comparing the two.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tt97jejDHHXcXgqDFEGpiy
+---
+ CMakeLists.txt                 |  1 +
+ app/main.cpp                   |  2 +
+ base/radio_temp.hpp            | 13 +++++
+ hud/osd_menu_rows.cpp          | 14 ++++++
+ hud/osd_ui.cpp                 |  2 +
+ hud/settings.hpp               |  2 +
+ radio/ar8030_link_stats.cpp    |  8 ++++
+ radio/radio_temp.hpp           | 88 ++++++++++++++++++++++++++++++++++
+ tools/test/radio_temp_test.cpp | 62 ++++++++++++++++++++++++
+ ui/menu_caps.hpp               |  1 +
+ ui/menu_rows.cpp               |  7 +++
+ ui/menu_rows_tests.cpp         |  5 ++
+ 12 files changed, 205 insertions(+)
+ create mode 100644 base/radio_temp.hpp
+ create mode 100644 radio/radio_temp.hpp
+ create mode 100644 tools/test/radio_temp_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 55434b8..c05f255 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -355,6 +355,7 @@ if(KESTREL_TESTS)
+     kestrel_test(std_modes_test)      # display/kms/std_modes.h: header only
+     kestrel_test(edid_caps_test)      # display/kms/edid_caps.h: header only
+     kestrel_test(fan_mode_test)       # platform/fan_mode.hpp: header only
++    kestrel_test(radio_temp_test)     # radio/radio_temp.hpp: header only
+     kestrel_test(sync_verified_test)  # display/sync_verified.hpp: header only
+     kestrel_test(rows_race_test)      # display/rows_race.hpp: header only
+     kestrel_test(race_next_test)      # display/race_next.hpp: header only
+diff --git a/app/main.cpp b/app/main.cpp
+index 30e304f..b5d87ab 100644
+--- a/app/main.cpp
++++ b/app/main.cpp
+@@ -18,6 +18,7 @@
+ #include "base/ltrace.hpp"
+ #include "base/restart.hpp"
+ #include "base/sd_log.hpp"
++#include "base/radio_temp.hpp"
+ #include "base/settings.hpp"
+ #include "display/settings.hpp"
+ #include "dvr/dvr.hpp"
+@@ -267,6 +268,7 @@ int main(int argc, char **argv)
+     // SYSTEM > Fan: fpvos-fan keeps the stock speed until it is told.
+     if (platform::fan::available() && !platform::fan::apply(g_settings.get(hud::setting::fan_smart)))
+         printf("fan: its mode could not be set\n");
++    g_radio_temp_wanted.store(platform::fan::available() && g_settings.get(hud::setting::radio_sensor));
+ 
+     if (osd) {
+         // Show the camera's own modes in the VIDEO tab instead of the
+diff --git a/base/radio_temp.hpp b/base/radio_temp.hpp
+new file mode 100644
+index 0000000..7fdedae
+--- /dev/null
++++ b/base/radio_temp.hpp
+@@ -0,0 +1,13 @@
++#pragma once
++#include <atomic>
++#include <climits>
++
++// SYSTEM > Radio Sensor, between the menu (which asks for it and shows it) and
++// the radio link (which reads it, radio/radio_temp.hpp) - neither knows the
++// other.
++
++inline constexpr int kRadioTempNone = INT_MIN;
++// The menu's: read it.
++inline std::atomic<bool> g_radio_temp_wanted{false};
++// The last reading, tenths of a degree C; kRadioTempNone: none.
++inline std::atomic<int> g_radio_temp{kRadioTempNone};
+diff --git a/hud/osd_menu_rows.cpp b/hud/osd_menu_rows.cpp
+index 3c63c22..2231506 100644
+--- a/hud/osd_menu_rows.cpp
++++ b/hud/osd_menu_rows.cpp
+@@ -14,6 +14,7 @@
+ #include "display/screen_profile.hpp"
+ #include "display/screen_rescue.hpp"
+ #include "base/camera_lead.hpp"
++#include "base/radio_temp.hpp"
+ #include "platform/fan_mode.hpp"
+ 
+ #include <algorithm>
+@@ -600,6 +601,13 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
+         setting("fan", smart ? 1 : 0,
+                 {{0, "FIXED 80%"}, {1, known ? "SMART " + std::to_string(fan_percent_) + "%" : "SMART"}}, false);
+     }
++    if (platform::fan::available() && !analog_on()) {
++        const bool on = g_radio_temp_wanted.load();
++        const int c = g_radio_temp.load();
++        setting("radio_sensor", on ? 1 : 0, {{0, "OFF"}, {1, "ON"}}, false);
++        reading("radio_temp", !on ? "SENSOR OFF" : c == kRadioTempNone ? "NO READING"
++                                  : std::to_string((c + 5) / 10) + " C");
++    }
+     reading("build", KESTREL_GND_BUILD_TIME);
+     // The version and the source it was built from, as on the AR9311s.
+     reading("version", std::string(KESTREL_GND_VERSION) + " (" + KESTREL_GND_GIT_HASH + ")");
+@@ -828,6 +836,12 @@ bool OSD::ui_own_apply(const std::string& id, int value) {
+         printf("menu: SYSTEM > Fan: %s\n", value ? "SMART" : "FIXED 80%");
+         return true;
+     }
++    if (id == "radio_sensor") {
++        settings_.set(hud::setting::radio_sensor, value != 0);
++        g_radio_temp_wanted.store(value != 0);
++        printf("menu: SYSTEM > Radio Sensor: %s\n", value ? "ON" : "OFF");
++        return true;
++    }
+     if (id == "wifi") { wifi_ap_set(value != 0); return true; }   // for this session only
+     if (id == "calibrate_screen") { open_cal_intro("", 0); return true; }
+     return false;
+diff --git a/hud/osd_ui.cpp b/hud/osd_ui.cpp
+index 8b43a9f..7ab5e43 100644
+--- a/hud/osd_ui.cpp
++++ b/hud/osd_ui.cpp
+@@ -63,6 +63,8 @@ void OSD::ui_update(uint64_t now) {
+     m.menu.analog = analog_caps();
+     m.menu.system.analog_diag = analog_on();   // SYSTEM > ANALOG RECEIVER > Diagnostic Capture
+     m.menu.system.fan = platform::fan::available();
++    // The sensor is the VRX Pro's, which fpvos-fan marks; the analog receiver reads it itself.
++    m.menu.system.radio_temp = platform::fan::available() && !analog_on();
+     // HUD > Trick Library: the tricks, for its keys (the page draws them from motion/).
+     if (!b.trick_library || b.trick_library->size() != motion::trick_moves().size()) {
+         auto lib = std::make_shared<std::vector<kestrel_ui::TrickLibraryMove>>();
+diff --git a/hud/settings.hpp b/hud/settings.hpp
+index 76c7602..293d2ce 100644
+--- a/hud/settings.hpp
++++ b/hud/settings.hpp
+@@ -27,5 +27,7 @@ inline constexpr Setting<int> osd_refresh{"osd_refresh", 1000};
+ inline constexpr Setting<bool> stats{"stats", false};
+ // SYSTEM > Fan (platform/fan_mode.hpp): by the temperature, or the stock speed.
+ inline constexpr Setting<bool> fan_smart{"fan_smart", false};
++// SYSTEM > Radio Sensor: the temperature next to the radio is read (base/radio_temp.hpp).
++inline constexpr Setting<bool> radio_sensor{"radio_sensor", false};
+ 
+ }  // namespace hud::setting
+diff --git a/radio/ar8030_link_stats.cpp b/radio/ar8030_link_stats.cpp
+index f39cde5..b6dfa7f 100644
+--- a/radio/ar8030_link_stats.cpp
++++ b/radio/ar8030_link_stats.cpp
+@@ -1,6 +1,7 @@
+ // The AR8030 link's figures: the link's stats (its own thread), the channel
+ // scan, and the air delay by the radio clock.
+ #include "radio/ar8030_link_detail.hpp"
++#include "radio/radio_temp.hpp"
+ 
+ using namespace radio;
+ 
+@@ -376,6 +377,8 @@ void Ar8030Link::stats_run() {
+     // small radio requests a pass, next to the resend map's one per 100 ms.
+     const uint64_t stats_period = 500;
+     uint64_t next_link = 0, next_stats = now_ms() + stats_period, last_stats = 0;
++    g_radio_temp.store(kRadioTempNone);
++    radio::temp::Reader temperature;
+     std::unique_lock<std::mutex> lk(stats_mu);
+     while (!stats_stop) {
+         lk.unlock();
+@@ -430,9 +433,14 @@ void Ar8030Link::stats_run() {
+         // radio's answer - a lost one held the next picture for a second.
+         poll_ap_time();
+         poll_resends();
++        if (bb_dev)
++            temperature.poll(t, g_radio_temp_wanted.load(), [this](uint32_t id, const uint8_t* in, uint8_t* out) {
++                return ar_ioctl((bb_dev_handle_t *)bb_dev, id, in, out);
++            });
+         lk.lock();
+         stats_cv.wait_for(lk, std::chrono::milliseconds(35), [this] { return stats_stop; });
+     }
++    g_radio_temp.store(kRadioTempNone);
+ }
+ 
+ void Ar8030Link::update_stats(size_t frame_size) {
+diff --git a/radio/radio_temp.hpp b/radio/radio_temp.hpp
+new file mode 100644
+index 0000000..1667b1a
+--- /dev/null
++++ b/radio/radio_temp.hpp
+@@ -0,0 +1,88 @@
++#pragma once
++// SYSTEM > Radio Sensor (VRX Pro): the temperature next to the radio's front
++// end, from an NTC on its spare ADC (channel 4), while the digital link runs.
++// Only read: nothing acts on it. Off unless asked for - whether the reading
++// costs the link anything is not known, so it starts and stops on a live link,
++// for comparing the two.
++#include "base/radio_temp.hpp"
++#include <cstdint>
++#include <cstdio>
++
++namespace radio::temp {
++
++inline constexpr int kNone = kRadioTempNone;
++
++inline constexpr uint32_t kSet = 0x020000c8, kGet = 0x010000c8;   // the project dispatch
++inline constexpr uint8_t kStart = 0x8a, kStop = 0x8b, kRead = 0x89, kChannel = 4;
++inline constexpr uint32_t kSampleMs = 500;                        // stock's
++inline constexpr uint64_t kEveryMs = 2000;
++
++// The sensor's table (mV, degrees C), as third_party/analogascention has it.
++// kNone outside what the sensor can give: not running yet, or not there.
++inline int tenths(int mv) {
++    static constexpr int t[12][2] = {{0, 500}, {15, 740}, {25, 900}, {40, 1076}, {50, 1193}, {65, 1370},
++                                     {75, 1440}, {85, 1510}, {95, 1570}, {105, 1660}, {115, 1700}, {125, 1740}};
++    if (mv < 300 || mv > 2000) return kNone;
++    if (mv <= t[0][1]) return t[0][0] * 10;
++    for (int i = 1; i < 12; i++)
++        if (mv <= t[i][1])
++            return t[i - 1][0] * 10 + (t[i][0] - t[i - 1][0]) * 10 * (mv - t[i - 1][1]) / (t[i][1] - t[i - 1][1]);
++    return t[11][0] * 10;
++}
++
++// One bring-up's: a new radio session measures nothing until it is asked.
++class Reader {
++public:
++    // request(id, in, out) -> 0 when the radio answered; both 256 bytes.
++    template <class Request> void poll(uint64_t now_ms, bool wanted, Request&& request) {
++        if (!wanted) {
++            if (on_) {
++                send(kStop, request);
++                printf("ar8030: radio temperature: off\n");
++            }
++            *this = Reader{};
++            g_radio_temp.store(kNone);
++            return;
++        }
++        if (gave_up_ || now_ms < next_ms_) return;
++        next_ms_ = now_ms + kEveryMs;
++        if (!on_) {
++            const int rc = send(kStart, request);
++            printf("ar8030: radio temperature: on -> %d\n", rc);
++            if (rc == 0) on_ = true; else failed();
++            return;
++        }
++        uint8_t in[256] = {kRead, 0, 0, 0, kChannel}, out[256] = {0};
++        const int rc = request(kGet, in, out);
++        const int mv = (int)(out[4] | (uint32_t)out[5] << 8 | (uint32_t)out[6] << 16 | (uint32_t)out[7] << 24);
++        const int c = rc == 0 ? tenths(mv) : kNone;
++        if (c == kNone) { failed(); return; }
++        fails_ = 0;
++        g_radio_temp.store(c);
++        if (now_ms >= log_ms_) {
++            log_ms_ = now_ms + 10000;
++            printf("ar8030: radio temperature: %d.%d C (%d mV)\n", c / 10, c % 10, mv);
++        }
++    }
++
++private:
++    template <class Request> static int send(uint8_t command, Request&& request) {
++        uint8_t in[256] = {command, 0, 0, 0, kChannel}, out[256] = {0};
++        in[8] = kSampleMs & 255;
++        in[9] = kSampleMs >> 8;
++        return request(kSet, in, out);
++    }
++    // Five in a row: no reading here, and the radio is not asked again until
++    // the row is switched off and on, or the radio comes up again.
++    void failed() {
++        if (++fails_ < 5) return;
++        gave_up_ = true;
++        g_radio_temp.store(kNone);
++        printf("ar8030: radio temperature: no reading, not asked for again\n");
++    }
++    bool on_ = false, gave_up_ = false;
++    int fails_ = 0;
++    uint64_t next_ms_ = 0, log_ms_ = 0;
++};
++
++}  // namespace radio::temp
+diff --git a/tools/test/radio_temp_test.cpp b/tools/test/radio_temp_test.cpp
+new file mode 100644
+index 0000000..7818173
+--- /dev/null
++++ b/tools/test/radio_temp_test.cpp
+@@ -0,0 +1,62 @@
++// radio/radio_temp.hpp: the sensor's table, and what the radio is asked when.
++#include "radio/radio_temp.hpp"
++#include <vector>
++
++static int failed = 0;
++#define CHECK(c) do { if (!(c)) { printf("FAIL %d: %s\n", __LINE__, #c); failed++; } } while (0)
++
++using namespace radio::temp;
++
++struct Radio {
++    std::vector<int> asked;   // each request's sub-command
++    int mv = 1193, rc = 0;
++    int operator()(uint32_t id, const uint8_t* in, uint8_t* out) {
++        CHECK(id == (in[0] == kRead ? kGet : kSet));
++        CHECK(in[4] == 4);
++        if (in[0] == kStart) CHECK(in[8] == 0xf4 && in[9] == 1);
++        asked.push_back(in[0]);
++        if (in[0] == kRead) { out[4] = mv & 255; out[5] = mv >> 8; }
++        return rc;
++    }
++};
++
++int main() {
++    CHECK(tenths(1193) == 500 && tenths(1076) == 400 && tenths(1740) == 1250 && tenths(1900) == 1250);
++    CHECK(tenths(1134) > 440 && tenths(1134) < 460);
++    CHECK(tenths(400) == 0 && tenths(0) == kNone && tenths(299) == kNone && tenths(2001) == kNone && tenths(-5) == kNone);
++
++    Radio r;
++    Reader t;
++    for (uint64_t ms = 0; ms < 20000; ms += 35) t.poll(ms, false, r);
++    CHECK(r.asked.empty());                                   // off: the radio never hears of it
++    t.poll(20000, true, r);
++    CHECK(r.asked == std::vector<int>{kStart} && g_radio_temp == kNone);
++    t.poll(20035, true, r);
++    CHECK(r.asked.size() == 1);
++    t.poll(22000, true, r);
++    CHECK(r.asked.back() == kRead && g_radio_temp == 500);
++    for (uint64_t ms = 22035; ms < 32000; ms += 35) t.poll(ms, true, r);
++    CHECK(r.asked.size() == 6);                               // one each 2 s
++    t.poll(32000, false, r);
++    CHECK(r.asked.back() == kStop && g_radio_temp == kNone);
++    const size_t n = r.asked.size();
++    t.poll(40000, false, r);
++    CHECK(r.asked.size() == n);                               // stopped once
++
++    // No sensor: it stops asking, and a switch off and on asks again.
++    Radio none; none.mv = 0;
++    Reader u;
++    for (uint64_t ms = 0; ms < 60000; ms += 35) u.poll(ms, true, none);
++    CHECK(none.asked.size() == 6 && g_radio_temp == kNone);          // the start and five reads
++    u.poll(60000, false, none);
++    u.poll(60035, true, none);
++    CHECK(none.asked.back() == kStart);
++
++    // A radio that refuses it is not asked for ever.
++    Radio refuses; refuses.rc = -95;
++    Reader v;
++    for (uint64_t ms = 0; ms < 60000; ms += 35) v.poll(ms, true, refuses);
++    CHECK(refuses.asked == std::vector<int>(5, kStart));
++    if (!failed) puts("PASS: the radio's temperature");
++    return failed != 0;
++}
+diff --git a/ui/menu_caps.hpp b/ui/menu_caps.hpp
+index a35e0cf..5953cf3 100644
+--- a/ui/menu_caps.hpp
++++ b/ui/menu_caps.hpp
+@@ -44,6 +44,7 @@ struct SystemCaps {
+     bool quad_finder = false;  // Lost Quad Finder: the last position is kept, and its QR code drawn
+     bool analog_diag = false;  // ANALOG RECEIVER > Diagnostic Capture (while the analog receiver is on)
+     bool fan = false;          // Fan: the stock speed, or by the temperature
++    bool radio_temp = false;   // Radio Sensor, and INFO's Radio Temperature
+ };
+ 
+ // What the VIDEO tab lists besides Video Mode, Max Bitrate and the camera's
+diff --git a/ui/menu_rows.cpp b/ui/menu_rows.cpp
+index 3cfb835..311e5ea 100644
+--- a/ui/menu_rows.cpp
++++ b/ui/menu_rows.cpp
+@@ -356,6 +356,10 @@ std::vector<MenuRow> system_rows(int zone, const SystemCaps& caps, const UiPrefe
+         rows.push_back(external("fan", "Fan",
+             "FIXED 80%: the stock speed, whatever the temperature. SMART: quieter while the receiver is cool, faster "
+             "as its processor warms: 40% up to 50 C, 80% at 65 C, 100% from 75 C. The figure beside it is the speed now."));
++    if (caps.radio_temp)
++        rows.push_back(external("radio_sensor", "Radio Sensor",
++            "ON: reads the temperature next to the radio and shows it under INFO, Radio Temperature. The fan does not "
++            "follow it. New, and it might cost the link something: compare the link with it ON and OFF."));
+     heading("WHERE YOU FLY");
+     rows.push_back(external("licence", "Amateur Licence",
+         "Whether you hold an amateur radio licence. With it, the amateur band of your country's ITU region "
+@@ -374,6 +378,9 @@ std::vector<MenuRow> system_rows(int zone, const SystemCaps& caps, const UiPrefe
+     rows.push_back(external("build", "Build", "When this receiver application was built."));
+     rows.push_back(external("version", "Version", "The receiver application version and source revision."));
+     rows.push_back(external("decoder", "Decoder", "The hardware video decoder."));
++    if (caps.radio_temp)
++        rows.push_back(external("radio_temp", "Radio Temperature",
++            "The temperature next to the radio, every 2 seconds while Radio Sensor is ON."));
+     // ANALOG: what the receiver is, and a tool for AnalogAscention's bug
+     // reports, last.
+     if (caps.analog_diag) {
+diff --git a/ui/menu_rows_tests.cpp b/ui/menu_rows_tests.cpp
+index 71ac447..bfdf1cd 100644
+--- a/ui/menu_rows_tests.cpp
++++ b/ui/menu_rows_tests.cpp
+@@ -242,6 +242,11 @@ int main() {
+         SystemCaps fan; fan.fan = true;
+         check(names(system_rows(-1, fan)).find("Fan, WHERE YOU FLY") != std::string::npos &&
+                   !find(system_rows(-1, SystemCaps{}), "fan"), "SYSTEM: Fan only where the firmware can set it");
++        SystemCaps sensor; sensor.radio_temp = true;
++        check(names(system_rows(-1, sensor)).find("Radio Sensor, WHERE YOU FLY") != std::string::npos &&
++                  names(system_rows(-1, sensor)).find("Decoder, Radio Temperature") != std::string::npos &&
++                  !find(system_rows(-1, SystemCaps{}), "radio_sensor") && !find(system_rows(-1, SystemCaps{}), "radio_temp"),
++              "SYSTEM: Radio Sensor and its reading only where there is one");
+         // The region's steps, as the VRX Pro's menu took them.
+         const auto at = region_choices(-1, false);
+         check(!at.at("country").enabled && at.at("area").choices.front().label == "NOT SET", "No area: Country waits for one");
+-- 
+2.43.0
+

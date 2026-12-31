@@ -113,6 +113,10 @@ from the SoC's temperature: 40 % up to 50 C, 80 % at 65 C, 100 % from 75 C, and
 80 % whenever the temperature cannot be read. The figures are in
 `/etc/default/fpvos-fan`; the menu's choice reaches it in `/run/fpvos-fan.mode`.
 
+The fan does not follow the radio's own temperature. **SYSTEM › Radio Sensor**
+only shows it: an NTC on the radio's spare ADC (channel 4), started with SET
+0x020000c8 {0x8a}, read with GET 0x010000c8 {0x89} and stopped with {0x8b}.
+
 ## How it boots
 
 `fpvos-bootchain` passes the built `Image` to `boot/mkbootchain.py --kernel`,
