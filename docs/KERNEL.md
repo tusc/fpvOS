@@ -106,6 +106,12 @@ cooling device: the zone's `power_allocator` governor only drives devices with
 a power model, so it would never switch a GPIO fan. If the zone cannot be
 read, the fan runs.
 
+On the VRX Pro this pin does not change the fan's speed or stop it. The fan is
+on PWM `fe6e0000.pwm`, which stock's `pwm_ctl.sh` leaves at 80 %.
+`/usr/sbin/fpvos-fan` sets it from the SoC's temperature instead: 40 % up to
+50 C, 80 % at 65 C, 100 % from 75 C, and 80 % whenever the temperature cannot
+be read. The figures are in `/etc/default/fpvos-fan`.
+
 ## How it boots
 
 `fpvos-bootchain` passes the built `Image` to `boot/mkbootchain.py --kernel`,
