@@ -100,7 +100,7 @@ row (like Bind) runs when you press OK.
 | | Screen Mode | Auto, or a mode your screen offers (`WxH @ N Hz`) |
 | | WiFi AP | ON · OFF (see [the spectator view](#the-wifi-spectator-view)) |
 | | Lost Quad Finder | read-only: how old the quad's last GPS position is, with its QR code (see [finding a lost quad](#finding-a-lost-quad)) |
-| | Fan | FIXED 80% · SMART (VRX Pro): the stock speed, or quieter while the receiver is cool and faster as its processor warms |
+| | Fan | FIXED 80% · SMART (VRX Pro): the stock speed, or quieter while the receiver is cool and faster as its processor warms. On SMART the row shows the speed now: SMART 40% |
 | | Where you fly | Amateur Licence, Area, Country and Timezone |
 
 **Frame Mode** is how a picture reaches the screen. **SPLIT** is the lowest
