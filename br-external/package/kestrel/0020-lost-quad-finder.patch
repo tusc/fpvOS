@@ -1,0 +1,803 @@
+From 1383fa444334ff031b94958677b2274250496640 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 17:06:20 +0000
+Subject: [PATCH] SYSTEM > Lost Quad Finder: the last GPS position, for a
+ phone's map
+
+The flight controller's GPS, as the air unit polls it, is followed while it
+comes. When the quad has been quiet for 5 s, and was armed or more than 50 m
+from home, the idle screen shows where it last was: distance and direction
+from home, the coordinates, how old they are, and a QR code that opens the map
+on a phone. A quad landed at home and unplugged shows nothing. The card needs
+the idle screen, so it never covers a picture, and goes when the quad is back.
+
+SYSTEM > Lost Quad Finder has the same at any time, after a restart too. The
+position is kept in last-position.yaml beside the settings, not in them: a
+recording's header carries all the settings. The log never says where.
+
+The VRX Pro only. It needs a GPS on the quad and an fpvOS air unit. The WiFi
+row's QR drawing is shared with it (OSD::px_qr), its codes as before.
+
+PandoraOS has a drone finder with a QR code of the last position; the idea is
+theirs too, none of its code is used.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Tt97jizUfvKsrZNaym1Zqz
+---
+ CMakeLists.txt                  |   3 +-
+ base/settings.hpp               |   2 +
+ hud/hud_finder.cpp              |  97 +++++++++++++++++++
+ hud/hud_idle.cpp                |   2 +-
+ hud/hud_menu.cpp                |  65 ++++---------
+ hud/osd.cpp                     |   2 +
+ hud/osd.hpp                     |  20 ++++
+ hud/osd_frame.cpp               |   2 +
+ hud/osd_menu_rows.cpp           |  12 +++
+ hud/osd_ui.cpp                  |   1 +
+ tools/test/hud_shot.cpp         |  21 ++++
+ tools/test/quad_finder_test.cpp | 113 +++++++++++++++++++++
+ ui/menu_caps.hpp                |   1 +
+ ui/menu_rows.cpp                |   4 +
+ ui/menu_rows.hpp                |   2 +-
+ ui/menu_rows_tests.cpp          |   3 +
+ ui/quad_finder.hpp              | 167 ++++++++++++++++++++++++++++++++
+ 17 files changed, 467 insertions(+), 50 deletions(-)
+ create mode 100644 hud/hud_finder.cpp
+ create mode 100644 tools/test/quad_finder_test.cpp
+ create mode 100644 ui/quad_finder.hpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b703d2c..010acd9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -232,7 +232,7 @@ kestrel_module(hud FOLDERS hud icons DEPS ui screen bsp render msp display platf
+             hud/osd_images.cpp hud/osd_frame.cpp hud/osd_video.cpp hud/osd_radio.cpp hud/osd_menu_rows.cpp hud/osd_calibrate.cpp hud/osd_prompt.cpp hud/osd_keys.cpp hud/osd_ui.cpp
+             hud/hud_idle.cpp hud/hud_analog.cpp hud/hud_strip.cpp hud/hud_arena.cpp hud/hud_betaflight.cpp hud/hud_tricks.cpp hud/hud_trick_library.cpp
+             hud/osd_channel.cpp hud/osd_analog.cpp hud/osd.cpp hud/hud_canopy.cpp hud/hud_lock.cpp
+-            hud/hud_menu.cpp hud/vec_icons.cpp hud/bg_video.cpp hud/link_view.cpp hud/analog_rows.cpp
++            hud/hud_menu.cpp hud/hud_finder.cpp hud/vec_icons.cpp hud/bg_video.cpp hud/link_view.cpp hud/analog_rows.cpp
+     LIBS kg_version ${GFX_LIBRARIES} ${CAIRO_LIBRARIES} ${DRM_LIBRARIES} ${FFMPEG_LIBRARIES})
+ kestrel_module(ui_lvgl FOLDERS ui_lvgl DEPS ui)
+ include(cmake/overlay.cmake)   # the recording's HUD overlay track, both engines
+@@ -348,6 +348,7 @@ if(KESTREL_TESTS)
+     kestrel_test(platform_test platform)
+     kestrel_test(rc_buttons_test)   # platform/rc_buttons.hpp's frames and levels: header only
+     kestrel_test(battery_alarm_test)
++    kestrel_test(quad_finder_test base)
+     kestrel_test(air_clock_test radio)
+     kestrel_test(display_lock_test)
+     kestrel_test(lead_lock_test)      # display/lead_lock.hpp, lock_target.hpp: header only
+diff --git a/base/settings.hpp b/base/settings.hpp
+index 670c9f4..6aa55db 100644
+--- a/base/settings.hpp
++++ b/base/settings.hpp
+@@ -40,6 +40,8 @@ public:
+     Settings& operator=(const Settings&) = delete;
+ 
+     void load(const std::string& filename);
++    // The file load() was given, "" before it.
++    std::string filename() { std::lock_guard<std::mutex> lock(_mutex); return _filename; }
+     // Writes the file now if a change is not on disk yet. set() only queues the
+     // write, so anything about to restart the app, or hand over to a script
+     // or process that reads the file, calls this first.
+diff --git a/hud/hud_finder.cpp b/hud/hud_finder.cpp
+new file mode 100644
+index 0000000..c49bded
+--- /dev/null
++++ b/hud/hud_finder.cpp
+@@ -0,0 +1,97 @@
++// The lost quad finder on the VRX Pro (ui/quad_finder.hpp follows the position):
++// the card on the idle screen once the quad went quiet, and the QR codes, the
++// menu's too (hud/hud_menu.cpp).
++#include "hud/osd_detail.hpp"
++#include "third_party/qrcodegen.h"
++
++const OSD::QrCode& OSD::qr_code(QrCode& q, const std::string& text) {
++    if (q.made && q.text == text) return q;
++    q.text = text; q.made = true; q.n = 0; q.m.clear();
++    uint8_t tmp[qrcodegen_BUFFER_LEN_FOR_VERSION(10)], code[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
++    // Medium error correction, raised where the version has room for more:
++    // read off a screen, at an angle, through a phone's camera.
++    if (text.empty() || !qrcodegen_encodeText(text.c_str(), tmp, code, qrcodegen_Ecc_MEDIUM, 1, 10,
++                                              qrcodegen_Mask_AUTO, true))
++        return q;
++    q.n = qrcodegen_getSize(code);
++    q.m.resize((size_t)q.n * q.n);
++    for (int y = 0; y < q.n; y++)
++        for (int x = 0; x < q.n; x++) q.m[(size_t)y * q.n + x] = qrcodegen_getModule(code, x, y) ? 1 : 0;
++    return q;
++}
++
++float OSD::px_qr(const QrCode& q, float cx, float bottom, float size) {
++    // Dark on light with a quiet zone of 3 modules, whole pixels per module so
++    // no edge is smeared.
++    const int quiet = 3, total = q.n + 2 * quiet;
++    const float m = std::floor(size / (float)total);
++    if (!q.n || m < 2) return 0;   // a camera cannot read 1 pixel a module
++    const float white[3] = { 1, 1, 1 }, black[3] = { 0, 0, 0 };
++    const float s = m * (float)total;
++    const float qx = std::round(cx - s * 0.5f), qy = std::round(bottom - s);
++    px_fill(qx, qy, s, s, white, 1.0f);
++    for (int r = 0; r < q.n; r++) {
++        for (int c = 0; c < q.n;) {
++            if (!q.m[(size_t)r * q.n + c]) { c++; continue; }
++            int e = c;
++            while (e < q.n && q.m[(size_t)r * q.n + e]) e++;
++            px_fill(qx + (float)(quiet + c) * m, qy + (float)(quiet + r) * m, (float)(e - c) * m, m, black, 1.0f);
++            c = e;
++        }
++    }
++    return s;
++}
++
++long long OSD::finder_clock() {
++    // Before the clock is set it starts in 1970 (or at the image's own date).
++    const long long t = (long long)time(nullptr);
++    return t > 1750000000 ? t : 0;
++}
++
++void OSD::finder_update(const BfTelem& t) {
++    const bool linked = osd_vars.radio_link.state == 2;
++    if (!finder_.update(get_time_us(), t, linked, finder_clock())) return;
++    // Not where: pilots send their logs.
++    printf("finder: %s\n", finder_.lost() ? "the quad went quiet - its last position is on the idle screen" : "the quad is back");
++    render_requested = true;
++}
++
++bool OSD::finder_card_up(const Frame& f) const {
++    return f.vs == VideoState::Background && finder_.lost() && !analog_on();
++}
++
++// Where "HD Ready" stands otherwise, under the wordmark. Only with no picture,
++// so it never covers one, and away while a blade or the channel page is open.
++void OSD::draw_finder(Frame& f) {
++    if (!finder_card_up(f)) return;
++    const float a = 1.0f - std::min(1.0f, 3.0f * std::max({ui_open_[0], ui_open_[1], ui_band_}));
++    if (a < 0.003f) return;
++    using kestrel_ui::QuadFinder;
++    const HudTheme& T = hud_theme_current();
++    const QuadFinder::Fix& fix = finder_.fix();
++    int px = 0, py = 0, pw = f.screen_w, ph = f.screen_h;
++    if (dev) dev->picture_rect(f.screen_w, f.screen_h, px, py, pw, ph);
++    // Its size follows UI Scaling only as far as the room under the wordmark.
++    const float u = ph / 1080.0f * std::clamp(osd_vars.ui_scale, 0.7f, 1.15f);
++    const float w = 940 * u, h = 330 * u, pad = 26 * u;
++    const float x = px + (pw - w) * 0.5f, y = py + ph - h - 40 * ph / 1080.0f;
++    px_begin(f.screen_w, f.screen_h, x + w * 0.5f, y + h * 0.5f, 1.0f, a);
++    px_fill(x, y, w, h, T.ground, 0.92f);
++    px_fill(x, y, 5 * u, h, T.accent, 1.0f);
++    const float side = px_qr(qr_code(finder_qr_, QuadFinder::map_url(fix)),
++                             x + w - pad - (h - 2 * pad) * 0.5f, y + h - pad, h - 2 * pad);
++    (void)side;
++    const float tx = x + pad + 8 * u;
++    px_text("LAST POSITION OF THE QUAD", tx, y + 50 * u, 24 * u, 0, T.accent, 1.0f);
++    const std::string home = QuadFinder::from_home(fix);
++    px_text(home.empty() ? "Home not known" : home.c_str(), tx, y + 112 * u, 44 * u, 0, T.text, 1.0f);
++    px_text(QuadFinder::coordinates(fix).c_str(), tx, y + 168 * u, 32 * u, 0, T.text, 1.0f);
++    std::string seen = QuadFinder::age(fix, get_time_us(), finder_clock());
++    if (!seen.empty()) seen += ", ";
++    seen += std::to_string(fix.sats) + " satellites";
++    px_text(seen.c_str(), tx, y + 218 * u, 25 * u, 0, T.quiet, 1.0f);
++    px_text("Scan for the map.", tx, y + 270 * u, 22 * u, 0, T.quiet, 1.0f);
++    px_text("Kept in SYSTEM > Lost Quad Finder.", tx, y + 300 * u, 22 * u, 0, T.quiet, 1.0f);
++    px_flush();
++    canvas_->set_fade(1.0f);
++}
+diff --git a/hud/hud_idle.cpp b/hud/hud_idle.cpp
+index f449ec5..1dddbd1 100644
+--- a/hud/hud_idle.cpp
++++ b/hud/hud_idle.cpp
+@@ -70,7 +70,7 @@ void OSD::draw_idle_title(Frame& f) {
+         const float open_l = ease(ui_open_[0]), open_r = ease(ui_open_[1]);
+         // The radio's own link state (as the AR9311s' link_valid), not the HUD's
+         // debounced hud_connected_, which holds through a loss already idle.
+-        const float ready_a = osd_vars.radio_link.state == 2 ? 0.0f : 1.0f - ease(ui_band_);
++        const float ready_a = osd_vars.radio_link.state == 2 || finder_card_up(f) ? 0.0f : 1.0f - ease(ui_band_);
+         const float kPanel = 0.34f;
+         const float title_dx = (open_l - open_r) * kPanel * frustum_w;
+         float base_h = frustum_h * 0.663f;
+diff --git a/hud/hud_menu.cpp b/hud/hud_menu.cpp
+index 5990173..7d5fddc 100644
+--- a/hud/hud_menu.cpp
++++ b/hud/hud_menu.cpp
+@@ -16,7 +16,6 @@
+ #include "hud/osd.hpp"
+ #include "ui/hud_theme.hpp"
+ #include "hal/wifi_ap.hpp"
+-#include "third_party/qrcodegen.h"
+ #include <chrono>
+ #include <cmath>
+ #include <cstdio>
+@@ -41,31 +40,6 @@ int window_start(int sel, int count, int visible) {
+     return start;
+ }
+ 
+-// A QR code's modules, row-major, 1 dark - made again only when its text
+-// changes (the menu is drawn every frame).
+-struct Qr {
+-    std::string text;
+-    bool made = false;   // tried for this text (n stays 0 if it did not fit)
+-    int n = 0;
+-    std::vector<uint8_t> m;
+-};
+-
+-const Qr& qr_for(Qr& q, const std::string& text) {
+-    if (q.made && q.text == text) return q;
+-    q.text = text; q.made = true; q.n = 0; q.m.clear();
+-    uint8_t tmp[qrcodegen_BUFFER_LEN_FOR_VERSION(10)], code[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
+-    // Medium error correction, raised where the version has room for more:
+-    // read off a screen, at an angle, through a phone's camera.
+-    if (text.empty() || !qrcodegen_encodeText(text.c_str(), tmp, code, qrcodegen_Ecc_MEDIUM, 1, 10,
+-                                              qrcodegen_Mask_AUTO, true))
+-        return q;
+-    q.n = qrcodegen_getSize(code);
+-    q.m.resize((size_t)q.n * q.n);
+-    for (int y = 0; y < q.n; y++)
+-        for (int x = 0; x < q.n; x++) q.m[(size_t)y * q.n + x] = qrcodegen_getModule(code, x, y) ? 1 : 0;
+-    return q;
+-}
+-
+ }  // namespace
+ 
+ // side: 0 the goggle's blade, 1 the air unit's. x, y, w, h: the unfolded
+@@ -161,7 +135,7 @@ void OSD::draw_side_panel(int side, float x, float y, float w, float h, float u,
+     // second. Above the help; the rows stop above them.
+     float list_bottom = help_top - 20 * u;
+     if (n && items[sel].id == "wifi" && !editing && !v.pending[sel] && wifi_ap_on()) {
+-        static Qr qr_join, qr_page;
++        static QrCode qr_join, qr_page;
+         // The network's name and password from their file, once a second.
+         static std::string join_text, page_url;
+         static std::chrono::steady_clock::time_point read_at;
+@@ -171,8 +145,8 @@ void OSD::draw_side_panel(int side, float x, float y, float w, float h, float u,
+             join_text = wifi_ap_join_text();
+             page_url = wifi_ap_page_url();
+         }
+-        const Qr& a = qr_for(qr_join, join_text);
+-        const Qr& b = qr_for(qr_page, page_url);
++        const QrCode& a = qr_code(qr_join, join_text);
++        const QrCode& b = qr_code(qr_page, page_url);
+         const float gap = 24 * u, f_lab = 17 * u, lab_h = f_lab * 1.8f;
+         // As big as the blade's width allows, leaving three rows above them.
+         float side_px = (w - 2 * pad - gap) * 0.5f;
+@@ -183,24 +157,8 @@ void OSD::draw_side_panel(int side, float x, float y, float w, float h, float u,
+                          std::floor(side_px / (float)(b.n + 6)) >= 2;
+         if (fit) {
+             const float top = list_bottom - lab_h - side_px;
+-            const float white[3] = { 1, 1, 1 }, black[3] = { 0, 0, 0 };
+-            auto draw_qr = [&](const Qr& q, float cx, const char* label) {
+-                // Dark on light with a quiet zone of 3 modules, whole pixels
+-                // per module so no edge is smeared.
+-                const int quiet = 3, total = q.n + 2 * quiet;
+-                const float m = std::floor(side_px / (float)total);
+-                const float s = m * (float)total;
+-                const float qx = std::round(cx - s * 0.5f), qy = std::round(top + (side_px - s));
+-                px_fill(qx, qy, s, s, white, 1.0f);
+-                for (int r = 0; r < q.n; r++) {
+-                    for (int c = 0; c < q.n;) {
+-                        if (!q.m[(size_t)r * q.n + c]) { c++; continue; }
+-                        int e = c;
+-                        while (e < q.n && q.m[(size_t)r * q.n + e]) e++;
+-                        px_fill(qx + (float)(quiet + c) * m, qy + (float)(quiet + r) * m, (float)(e - c) * m, m, black, 1.0f);
+-                        c = e;
+-                    }
+-                }
++            auto draw_qr = [&](const QrCode& q, float cx, const char* label) {
++                px_qr(q, cx, top + side_px, side_px);
+                 px_text(label, cx, top + side_px + lab_h * 0.75f, f_lab, 1, T.text, 1.0f);
+             };
+             const float c0 = x + pad + side_px * 0.5f, c1 = x + w - pad - side_px * 0.5f;
+@@ -210,6 +168,19 @@ void OSD::draw_side_panel(int side, float x, float y, float w, float h, float u,
+         }
+     }
+ 
++    // ---- SYSTEM > Lost Quad Finder: the last position as a map link's code,
++    // and in figures for a phone with no signal out there. In the same place.
++    if (n && items[sel].id == "quad_finder" && finder_.fix().valid()) {
++        const float f_lab = 19 * u, lab_h = f_lab * 1.8f;
++        const float side_px = std::min(w - 2 * pad, list_bottom - lab_h - (list_top + 3 * row_h + 20 * u));
++        const float cx = x + w * 0.5f;
++        // Without room for the code (a large UI Scaling) the figures alone.
++        const QrCode& q = qr_code(finder_qr_, kestrel_ui::QuadFinder::map_url(finder_.fix()));
++        const float s = px_qr(q, cx, list_bottom - lab_h, side_px);
++        px_text(kestrel_ui::QuadFinder::coordinates(finder_.fix()).c_str(), cx, list_bottom - lab_h * 0.25f, f_lab, 1, T.text, 1.0f);
++        list_bottom -= lab_h + s + 20 * u;
++    }
++
+     // ---- the rows ----
+     const float open_extra = editing ? row_h * 1.6f : 0.0f;    // the row being changed opens up
+     int visible = (int)((list_bottom - list_top - open_extra) / row_h);
+diff --git a/hud/osd.cpp b/hud/osd.cpp
+index 215a9dc..87cecb5 100644
+--- a/hud/osd.cpp
++++ b/hud/osd.cpp
+@@ -97,6 +97,8 @@ OSD::OSD(const hud::Parts& parts, Settings& settings, std::shared_ptr<display::D
+         fprintf(stderr, "hud: preferences: %s; the defaults\n", e.what());
+         prefs_take(hud_defaults());
+     }
++    // The last position an earlier run left (SYSTEM > Lost Quad Finder).
++    finder_.load(kestrel_ui::QuadFinder::path_beside(settings_.filename()));
+     // DVR > USB Storage: the card's log closed before the partition goes to
+     // the computer (the helper could not unmount it), opened again on return.
+     usb_storage_.on_card = [this](bool back) { sd_log::set_enabled(back && prefs_.debug); };
+diff --git a/hud/osd.hpp b/hud/osd.hpp
+index 6a3f017..5f90475 100644
+--- a/hud/osd.hpp
++++ b/hud/osd.hpp
+@@ -30,6 +30,7 @@
+ #include "ui/resources.hpp"
+ #include <optional>
+ #include "ui/record_on_arm.hpp"
++#include "ui/quad_finder.hpp"
+ #include "ui/canopy.hpp"
+ #include "ui/remote_config.hpp"
+ #include "msp/msp_osd.hpp"
+@@ -463,6 +464,23 @@ class OSD : public display::VideoListener {
+         void achan_open();
+         void achan_key(int key);
+         bool draw_analog_band(int W, int H, float band_x, float band_y, float band_w, float band_hp, float t);
++        // ---- the lost quad finder (hud_finder.cpp) ----
++        // A QR code's modules, row-major, 1 dark - made again only when its
++        // text changes (what shows one is drawn every frame).
++        struct QrCode {
++            std::string text;
++            bool made = false;   // tried for this text (n stays 0 if it did not fit)
++            int n = 0;
++            std::vector<uint8_t> m;
++        };
++        static const QrCode& qr_code(QrCode& q, const std::string& text);
++        // Drawn centred on cx, standing on `bottom`, at most `size` wide; the
++        // width it took, 0 where that is too small for a camera to read.
++        float px_qr(const QrCode& q, float cx, float bottom, float size);
++        kestrel_ui::QuadFinder finder_;     // under osd_mutex, fed in frame_timers
++        QrCode finder_qr_;
++        static long long finder_clock();    // the time of day, 0 if it is not set
++        void finder_update(const BfTelem& t);
+         // DVR > USB Storage, as every receiver runs it (ui/usb_storage_flow.hpp):
+         // followed in frame_timers, its panel in prompt_now.
+         kestrel_ui::UsbStorageFlow<dvr::usb_storage::Helper> usb_storage_;
+@@ -1022,6 +1040,8 @@ class OSD : public display::VideoListener {
+         kestrel_ui::arena::View arena_view(Frame& f);   // hud_arena.cpp
+         void air_pwr_text(const gnd::LinkStats& link, char* out, size_t n) const;
+         void draw_backdrop(Frame& f);            // hud_idle.cpp
++        void draw_finder(Frame& f);              // hud_finder.cpp
++        bool finder_card_up(const Frame& f) const;
+         void draw_idle_title(Frame& f);
+         // The idle screen's label: the receiver ("HD", white) and its state
+         // ("Ready", the theme's accent; a state in the quiet grey while it is
+diff --git a/hud/osd_frame.cpp b/hud/osd_frame.cpp
+index 964843c..f50819d 100644
+--- a/hud/osd_frame.cpp
++++ b/hud/osd_frame.cpp
+@@ -20,6 +20,7 @@ void OSD::render_frame() {
+     frame_video(f);
+     draw_backdrop(f);
+     draw_idle_title(f);
++    draw_finder(f);
+     draw_shade(f);
+     frame_wings(f);
+     draw_top_strip(f);
+@@ -284,6 +285,7 @@ void OSD::frame_timers() {
+         }
+     }
+     if (arm >= 0) arm_seen_ = arm;
++    finder_update(telem_now);
+     // SYSTEM > Time Zone, picked in the menu, from a phone or by the
+     // Companion (its Sync time, a flash: region/zones.hpp): its TZ goes into
+     // force here, on the thread that draws the clock (setenv() must not race
+diff --git a/hud/osd_menu_rows.cpp b/hud/osd_menu_rows.cpp
+index 6fa5f93..a614426 100644
+--- a/hud/osd_menu_rows.cpp
++++ b/hud/osd_menu_rows.cpp
+@@ -583,6 +583,18 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
+         w.help = wifi_ap_describe();
+         w.warning = "Warning: Before enabling, plug an external antenna to the wifi uFL connector.";
+     } else reading("wifi", "N/A");
++    {
++        using kestrel_ui::QuadFinder;
++        const QuadFinder::Fix& fix = finder_.fix();
++        const std::string home = QuadFinder::from_home(fix), age = QuadFinder::age(fix, get_time_us(), finder_clock());
++        reading("quad_finder", !fix.valid() ? "NO POSITION YET" : !age.empty() ? age : !home.empty() ? home : "KEPT");
++        ReceiverControl& c = b.controls["quad_finder"];
++        if (!fix.valid())
++            c.help = "Where the quad's GPS last said it was. It needs a GPS on the quad and an fpvOS air unit.";
++        else
++            c.help = (home.empty() ? std::string("Where") : home + ": where") + " the quad's GPS last said it was, with " +
++                     std::to_string(fix.sats) + " satellites. The code opens the map on a phone; a screen recording shows it too.";
++    }
+     {
+         ReceiverControl& cal = action("calibrate_screen", "ENTER: START", "");
+         cal.text = profile().calibrated() ? "DONE" : "NOT DONE";   // as the AR9311s' (app/ascent_controls.cpp)
+diff --git a/hud/osd_ui.cpp b/hud/osd_ui.cpp
+index aedafc1..57431ba 100644
+--- a/hud/osd_ui.cpp
++++ b/hud/osd_ui.cpp
+@@ -51,6 +51,7 @@ void OSD::ui_update(uint64_t now) {
+     m.menu.display = disp_caps();
+     m.menu.dvr = dvr_caps();
+     m.menu.system.web_region = true;
++    m.menu.system.quad_finder = true;
+     m.menu.beeper = has_beeper_.load(std::memory_order_relaxed);   // ALERTS' sounds
+     m.menu.live_preferences = true;
+     m.menu.first_tab[0] = 2;
+diff --git a/tools/test/hud_shot.cpp b/tools/test/hud_shot.cpp
+index 2d5848f..d7d958f 100644
+--- a/tools/test/hud_shot.cpp
++++ b/tools/test/hud_shot.cpp
+@@ -628,6 +628,27 @@ int main(int argc, char** argv) {
+     r.fc_screen({{{1, 2}, "ACRO"}, {{1, 45}, "16.4V"}, {{18, 2}, "00:42"}, {{18, 44}, "12.3A"}, {{9, 24}, "DISARMED"}});
+     r.video(2500);
+     r.shot((style + "_live").c_str());
++    if (getenv("HUD_SHOT_FINDER")) {   // the quad goes quiet in the air: the last position
++        BfTelem t;
++        t.have_gps = t.have_pos = t.have_home = true;
++        t.gps_fix = 1; t.sats = 14; t.lat = 47.3977419; t.lon = 8.5455938;
++        t.home_dist_m = 340; t.home_dir_deg = 225; t.arm = 1;
++        osd.test_set_telem(&t);
++        r.video(300);
++        r.st.link.state = 0;
++        r.st.video_mbps = 0;
++        r.publish();
++        const BfTelem none;
++        osd.test_set_telem(&none);
++        r.frames(3000);
++        r.scene_shot("finder_dropout", 0);       // no card yet
++        r.frames(6000);
++        r.scene_shot("finder_idle", 0);
++        // The menu, no pictures coming: the ground unit's blade, SYSTEM.
++        for (int k : {13, 0x104, 13, 0x103, 0x103, 0x103, 0x103, 0x102}) { osd.handle_key(k); r.frames(500); }
++        r.scene_shot("finder_menu", 0);
++        return 0;
++    }
+     auto weak_link = [&] {
+         // A weaker link: MCS 5 on 10 MHz, half the range left - the amber
+         // edge and the VIDEO track's colour.
+diff --git a/tools/test/quad_finder_test.cpp b/tools/test/quad_finder_test.cpp
+new file mode 100644
+index 0000000..dffa91f
+--- /dev/null
++++ b/tools/test/quad_finder_test.cpp
+@@ -0,0 +1,113 @@
++// ui/quad_finder.hpp: which position is kept, when a quad counts as lost, and
++// what is said of it.
++#include "ui/quad_finder.hpp"
++#include <cstdio>
++#include <string>
++#include <unistd.h>
++
++using kestrel_ui::QuadFinder;
++static int failed = 0;
++#define CHECK(c) do { if (!(c)) { printf("FAIL %d: %s\n", __LINE__, #c); failed++; } } while (0)
++
++static constexpr uint64_t S = 1000000;
++static BfTelem at(double lat, double lon, int home_m, int home_dir, int arm) {
++    BfTelem t;
++    t.have_gps = t.have_pos = t.have_home = true;
++    t.gps_fix = 1; t.sats = 12; t.lat = lat; t.lon = lon;
++    t.home_dist_m = home_m; t.home_dir_deg = home_dir; t.arm = arm;
++    return t;
++}
++static BfTelem no_gps(int arm) { BfTelem t; t.arm = arm; return t; }
++
++int main() {
++    {   // Quiet while armed: lost, after a dropout's length; back: not.
++        QuadFinder q;
++        CHECK(!q.update(1 * S, at(47.3977419, 8.5455938, 0, 0, 0), true, 0));
++        CHECK(q.fix().home_m == -1);                  // no home set yet
++        q.update(2 * S, at(47.3977419, 8.5455938, 5, 180, 1), true, 0);
++        q.update(3 * S, at(47.4001000, 8.5490000, 340, 225, 1), true, 0);
++        CHECK(!q.update(4 * S, BfTelem{}, false, 0));
++        CHECK(!q.update(7 * S, BfTelem{}, false, 0) && !q.lost());
++        CHECK(q.update(9 * S, BfTelem{}, false, 0) && q.lost());
++        CHECK(!q.update(20 * S, BfTelem{}, false, 0) && q.lost());
++        CHECK(q.fix().lat_e7 == 474001000 && q.fix().lon_e7 == 85490000);
++        CHECK(QuadFinder::from_home(q.fix()) == "340 m NE of home");   // home is SW of it
++        CHECK(QuadFinder::age(q.fix(), 63 * S, 0) == "1 min ago");
++        CHECK(q.update(30 * S, BfTelem{}, true, 0) && !q.lost());
++        CHECK(q.fix().valid());                       // kept for the menu
++    }
++    {   // Landed at home, disarmed, unplugged: not lost.
++        QuadFinder q;
++        q.update(1 * S, at(1, 2, 30, 90, 1), true, 0);
++        q.update(2 * S, at(1, 2, 8, 90, 0), true, 0);
++        CHECK(!q.update(20 * S, BfTelem{}, false, 0) && !q.lost());
++    }
++    {   // Crashed far out and disarmed there: lost.
++        QuadFinder q;
++        q.update(1 * S, at(1, 2, 300, 90, 1), true, 0);
++        q.update(2 * S, at(1, 2, 300, 90, 0), true, 0);
++        CHECK(q.update(20 * S, BfTelem{}, false, 0) && q.lost());
++    }
++    {   // The next quad has no GPS: the last one's place is not its.
++        QuadFinder q;
++        q.update(1 * S, at(1, 2, 300, 90, 1), true, 0);
++        q.update(9 * S, BfTelem{}, false, 0);
++        CHECK(q.lost());
++        q.update(10 * S, no_gps(0), true, 0);
++        q.update(11 * S, no_gps(1), true, 0);
++        CHECK(!q.update(30 * S, BfTelem{}, false, 0) && !q.lost());
++    }
++    {   // No fix, 0/0, out of range: never taken.
++        QuadFinder q;
++        BfTelem t = at(1, 2, 1, 1, 1); t.gps_fix = 0;
++        q.update(1 * S, t, true, 0);
++        q.update(2 * S, at(0, 0, 1, 1, 1), true, 0);
++        q.update(3 * S, at(91, 2, 1, 1, 1), true, 0);
++        CHECK(!q.fix().valid());
++        CHECK(!q.update(20 * S, BfTelem{}, false, 0));
++        CHECK(!q.update(30 * S, BfTelem{}, false, 0));
++    }
++    {   // Never heard at all.
++        QuadFinder q;
++        CHECK(!q.update(100 * S, BfTelem{}, false, 0) && !q.lost());
++    }
++    {   // The text: south and west, a leading zero in the fraction, the compass's seam.
++        QuadFinder::Fix f;
++        f.lat_e7 = -338567844; f.lon_e7 = -1000001;
++        CHECK(QuadFinder::coordinates(f) == "-33.8567844, -0.1000001");
++        CHECK(QuadFinder::map_url(f) == "https://maps.google.com/?q=-33.8567844,-0.1000001");
++        CHECK(QuadFinder::from_home(f).empty());
++        f.home_m = 1240;
++        f.home_deg = 338; CHECK(QuadFinder::from_home(f) == "1.2 km N of home");
++        f.home_deg = 337; CHECK(QuadFinder::from_home(f) == "1.2 km NW of home");
++        f.home_deg = 22;  CHECK(QuadFinder::from_home(f) == "1.2 km N of home");
++        f.home_deg = 23;  CHECK(QuadFinder::from_home(f) == "1.2 km NE of home");
++        CHECK(QuadFinder::age(f, 5 * S, 1000).empty());
++        f.wall_s = 1000;
++        CHECK(QuadFinder::age(f, 5 * S, 1000 + 7200) == "2 h ago");
++        CHECK(QuadFinder::age(f, 5 * S, 0).empty());   // the clock not set this time
++    }
++    {   // The next run finds it; the settings file never holds it.
++        char dir[] = "/tmp/quad_finder_XXXXXX";
++        CHECK(mkdtemp(dir));
++        const std::string set = std::string(dir) + "/kestrel-gnd.yaml", path = QuadFinder::path_beside(set);
++        CHECK(path == std::string(dir) + "/last-position.yaml");
++        CHECK(QuadFinder::path_beside("").empty());
++        {
++            QuadFinder q;
++            q.load(path);
++            CHECK(!q.fix().valid());
++            q.update(1 * S, at(-47.3977419, 170.5455938, 340, 225, 1), true, 1800000000);
++            q.update(9 * S, BfTelem{}, false, 1800000008);
++        }
++        QuadFinder q;
++        q.load(path);
++        CHECK(q.fix().lat_e7 == -473977419 && q.fix().lon_e7 == 1705455938);
++        CHECK(q.fix().home_m == 340 && q.fix().home_deg == 45 && q.fix().sats == 12);
++        CHECK(!q.lost());
++        CHECK(QuadFinder::age(q.fix(), 1 * S, 1800000000 + 3 * 86400) == "3 days ago");
++        unlink(path.c_str()); rmdir(dir);
++    }
++    printf(failed ? "%d failed\n" : "quad_finder: ok\n", failed);
++    return failed != 0;
++}
+diff --git a/ui/menu_caps.hpp b/ui/menu_caps.hpp
+index b80dad8..c978b6f 100644
+--- a/ui/menu_caps.hpp
++++ b/ui/menu_caps.hpp
+@@ -41,6 +41,7 @@ struct DisplayCaps {
+ // What a receiver's SYSTEM tab says besides the rows every one has.
+ struct SystemCaps {
+     bool web_region = false;   // the region can also be set from a phone, on the VRX's web page
++    bool quad_finder = false;  // Lost Quad Finder: the last position is kept, and its QR code drawn
+     bool analog_diag = false;  // ANALOG RECEIVER > Diagnostic Capture (while the analog receiver is on)
+ };
+ 
+diff --git a/ui/menu_rows.cpp b/ui/menu_rows.cpp
+index 002fc76..a7ec737 100644
+--- a/ui/menu_rows.cpp
++++ b/ui/menu_rows.cpp
+@@ -333,6 +333,10 @@ std::vector<MenuRow> system_rows(int zone, const SystemCaps& caps, const UiPrefe
+     auto heading = [&](const char* name) { MenuRow h; h.id = h.name = name; h.heading = true; rows.push_back(h); };
+     auto at = [&](const char* id) { return hud_choice(p, id, hud); };
+     rows.push_back(external("wifi", "WiFi AP", "The VRX's own WiFi access point, for the phone view."));
++    if (caps.quad_finder)
++        rows.push_back(external("quad_finder", "Lost Quad Finder",
++            "Where the quad's GPS last said it was, for a walk to it. The code opens the map on a phone. "
++            "It comes up by itself when the quad goes quiet armed or far from home."));
+     // One toggle for both: the logs on the card (where it keeps them) and
+     // what the receiver is spending, top left (ui/resources.hpp).
+     if (hud.card_logs || hud.fps_counter) {
+diff --git a/ui/menu_rows.hpp b/ui/menu_rows.hpp
+index 08d6a37..5d9465e 100644
+--- a/ui/menu_rows.hpp
++++ b/ui/menu_rows.hpp
+@@ -58,7 +58,7 @@ bool set_alerts_choice(UiPreferences& p, const std::string& id, int choice, cons
+ bool set_display_choice(UiPreferences& p, const std::string& id, int choice);
+ 
+ // The SYSTEM tab's rows, for the zone the menu shows (-1: none chosen): WiFi
+-// AP, Debug (the card's logs where HudCaps::card_logs, and the receiver's
++// AP, [Lost Quad Finder], Debug (the card's logs where HudCaps::card_logs, and the receiver's
+ // figures top left where HudCaps::fps_counter: one toggle), then WHERE YOU FLY (a
+ // heading) with Amateur Licence, Area, Country, and Timezone where the country
+ // has more than one zone (region_timezone_listed), then INFO (a heading) with
+diff --git a/ui/menu_rows_tests.cpp b/ui/menu_rows_tests.cpp
+index 42b42e3..dcf8a3a 100644
+--- a/ui/menu_rows_tests.cpp
++++ b/ui/menu_rows_tests.cpp
+@@ -233,6 +233,9 @@ int main() {
+               "ANALOG: the analog receiver's engine, by name, before Diagnostic Capture");
+         SystemCaps web; web.web_region = true;
+         check(find(system_rows(-1, web), "area")->help.find("web page") != std::string::npos, "The VRX Pro's web page in Area's help");
++        SystemCaps finder; finder.quad_finder = true;
++        check(names(system_rows(-1, finder)).find("Lost Quad Finder") != std::string::npos &&
++                  !find(system_rows(-1, SystemCaps{}), "quad_finder"), "SYSTEM: Lost Quad Finder only where it is drawn");
+         DisplayCaps cal; cal.calibrate_screen = true;
+         check(names(display_rows(p, cal)).find("ADVANCED, Calibrate Screen, Screen Mode") != std::string::npos,
+               "The VRX Pro: Calibrate Screen under ADVANCED, above Screen Mode");
+diff --git a/ui/quad_finder.hpp b/ui/quad_finder.hpp
+new file mode 100644
+index 0000000..f5c4568
+--- /dev/null
++++ b/ui/quad_finder.hpp
+@@ -0,0 +1,167 @@
++#pragma once
++// SYSTEM > Lost Quad Finder: where the aircraft last said it was. The flight
++// controller's GPS, as the air unit polls it (system/flight_telemetry.hpp), is
++// followed while it comes; the last fix is what is left when the quad goes
++// quiet. No drawing here: the VRX Pro's is hud/hud_finder.cpp.
++//
++// The fix is kept in a file of its own beside the settings, never in the
++// settings file: every recording's header carries all of the settings
++// (app/recording_header.hpp), and where somebody flies is not to go out with a
++// shared clip. For the same reason nothing here logs the coordinates.
++#include "base/settings.hpp"
++#include "system/flight_telemetry.hpp"
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++namespace kestrel_ui {
++
++class QuadFinder {
++public:
++    struct Fix {
++        int lat_e7 = 0, lon_e7 = 0;   // degrees x 1e7, as MSP_RAW_GPS sends them
++        int sats = 0;
++        int home_m = -1;              // from home, -1: not known
++        int home_deg = 0;             // the quad's bearing seen from home, 0 north
++        uint64_t mono_us = 0;         // when it came, 0: from the file (an earlier run)
++        long long wall_s = 0;         // the same by the clock, 0: the clock was not set
++        bool valid() const { return lat_e7 != 0 || lon_e7 != 0; }
++    };
++
++    // Past this from home a quad that went quiet disarmed is lost too: it was
++    // disarmed where it fell, not where the pilot stands.
++    static constexpr int kFarM = 50;
++    // Not seen for this long: gone (a dropout in flight is shorter).
++    static constexpr uint64_t kQuietUs = 5000000;
++    // While armed the file follows this often, for a receiver that loses its
++    // own power or restarts in the flight.
++    static constexpr uint64_t kSaveEveryUs = 30000000;
++
++    // The file beside the settings file ("" or no directory: kept in memory only).
++    static std::string path_beside(const std::string& settings_file) {
++        const size_t slash = settings_file.rfind('/');
++        return slash == std::string::npos ? std::string() : settings_file.substr(0, slash + 1) + "last-position.yaml";
++    }
++    // Reads the fix an earlier run left. Before the first update().
++    void load(const std::string& path) {
++        if (path.empty()) return;
++        file_.load(path);
++        Fix f;
++        f.lat_e7 = file_.get(kLat); f.lon_e7 = file_.get(kLon);
++        f.sats = file_.get(kSats);
++        f.home_m = file_.get(kHomeM); f.home_deg = ((file_.get(kHomeDeg) % 360) + 360) % 360;
++        f.wall_s = std::strtoll(file_.get(kWall).c_str(), nullptr, 10);
++        if (in_range(f.lat_e7 / 1e7, f.lon_e7 / 1e7)) fix_ = f;
++    }
++
++    // t: the telemetry as the HUD has it (have_pos goes with its age). linked:
++    // the radio hears the air unit. wall_s: the clock, 0 if it is not set.
++    // True when what lost() says has changed.
++    bool update(uint64_t now_us, const BfTelem& t, bool linked, long long wall_s) {
++        const bool was = lost_;
++        if (linked) { heard_us_ = now_us; lost_ = false; }
++        // Betaflight's fix is 1 (it has a 3D one or none), INAV's 1 or 2.
++        const bool good = linked && t.have_pos && t.have_gps && t.gps_fix > 0 && in_range(t.lat, t.lon);
++        if (good) {
++            fix_.lat_e7 = (int)std::lround(t.lat * 1e7);
++            fix_.lon_e7 = (int)std::lround(t.lon * 1e7);
++            fix_.sats = t.sats;
++            // 0 m at 0 degrees is what Betaflight sends with no home set.
++            const bool home = t.have_home && (t.home_dist_m != 0 || t.home_dir_deg != 0);
++            fix_.home_m = home ? t.home_dist_m : -1;
++            // It sends the way from the quad to home; the pilot walks the other.
++            fix_.home_deg = home ? (t.home_dir_deg + 180) % 360 : 0;
++            fix_.mono_us = now_us ? now_us : 1;
++            fix_.wall_s = wall_s;
++            this_flight_ = true;
++        }
++        if (linked && t.arm >= 0) {
++            if (arm_ == 1 && t.arm == 0) save();
++            // Another flight, maybe another quad's: one with no GPS is not to
++            // be looked for where the last one was.
++            if (arm_ != 1 && t.arm == 1) { this_flight_ = good; saved_us_ = now_us; }
++            arm_ = t.arm;
++        }
++        if (arm_ == 1 && good && now_us - saved_us_ >= kSaveEveryUs) { save(); saved_us_ = now_us; }
++        if (!linked && !lost_ && heard_us_ && now_us - heard_us_ >= kQuietUs) {
++            lost_ = this_flight_ && (arm_ == 1 || fix_.home_m > kFarM);
++            if (lost_) save();
++            heard_us_ = 0;   // decided, until it is heard again
++            arm_ = -1;
++            this_flight_ = false;
++        }
++        return lost_ != was;
++    }
++
++    const Fix& fix() const { return fix_; }
++    // The quad went quiet armed, or far from home, and has not come back.
++    bool lost() const { return lost_; }
++
++    // "47.3977419, 8.5455938": as every map app takes it typed in.
++    static std::string coordinates(const Fix& f) { return degrees(f.lat_e7) + ", " + degrees(f.lon_e7); }
++    // What the QR code opens: a web address, which every phone's camera takes
++    // (geo: is not offered by all of them).
++    static std::string map_url(const Fix& f) {
++        return "https://maps.google.com/?q=" + degrees(f.lat_e7) + "," + degrees(f.lon_e7);
++    }
++    // "340 m NE of home", "" where home is not known.
++    static std::string from_home(const Fix& f) {
++        if (f.home_m < 0) return {};
++        static const char* const kPoints[8] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
++        char b[48];
++        const char* point = kPoints[((f.home_deg * 2 + 45) / 90) % 8];
++        if (f.home_m < 1000) std::snprintf(b, sizeof b, "%d m %s of home", f.home_m, point);
++        else std::snprintf(b, sizeof b, "%.1f km %s of home", f.home_m / 1000.0, point);
++        return b;
++    }
++    // "12 s ago"; "" where it cannot be told (an earlier run, no clock).
++    static std::string age(const Fix& f, uint64_t now_us, long long wall_s) {
++        long long s = -1;
++        if (f.mono_us) s = now_us > f.mono_us ? (long long)((now_us - f.mono_us) / 1000000) : 0;
++        else if (f.wall_s > 0 && wall_s >= f.wall_s) s = wall_s - f.wall_s;
++        if (s < 0) return {};
++        char b[32];
++        if (s < 60) std::snprintf(b, sizeof b, "%lld s ago", s);
++        else if (s < 3600) std::snprintf(b, sizeof b, "%lld min ago", s / 60);
++        else if (s < 48 * 3600) std::snprintf(b, sizeof b, "%lld h ago", s / 3600);
++        else std::snprintf(b, sizeof b, "%lld days ago", s / 86400);
++        return b;
++    }
++
++private:
++    static constexpr Setting<int> kLat{"lat_e7", 0};
++    static constexpr Setting<int> kLon{"lon_e7", 0};
++    static constexpr Setting<int> kSats{"sats", 0};
++    static constexpr Setting<int> kHomeM{"home_m", -1};
++    static constexpr Setting<int> kHomeDeg{"home_deg", 0};
++    static constexpr Setting<std::string> kWall{"time", "0"};   // past an int in 2038
++
++    static bool in_range(double lat, double lon) {
++        return std::fabs(lat) <= 90.0 && std::fabs(lon) <= 180.0 && (lat != 0.0 || lon != 0.0);
++    }
++    // In whole numbers: a float has not the digits, and the text does not
++    // follow the locale's decimal comma.
++    static std::string degrees(int e7) {
++        const long long a = std::llabs((long long)e7);
++        char b[24];
++        std::snprintf(b, sizeof b, "%s%lld.%07lld", e7 < 0 ? "-" : "", a / 10000000, a % 10000000);
++        return b;
++    }
++    // Queued: Settings writes it from a thread of its own.
++    void save() {
++        file_.set(kLat, fix_.lat_e7); file_.set(kLon, fix_.lon_e7);
++        file_.set(kSats, fix_.sats);
++        file_.set(kHomeM, fix_.home_m); file_.set(kHomeDeg, fix_.home_deg);
++        file_.set(kWall, std::to_string(fix_.wall_s));
++    }
++
++    Settings file_;   // not the settings': its own small file
++    Fix fix_;
++    int arm_ = -1;
++    bool lost_ = false, this_flight_ = false;
++    uint64_t heard_us_ = 0, saved_us_ = 0;
++};
++
++} // namespace kestrel_ui
+-- 
+2.43.0
+

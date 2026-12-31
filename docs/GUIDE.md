@@ -11,6 +11,7 @@ How to fly and use fpvOS on the Caddx Ascent VRX Pro. This guide is for release
 - [DVR and the gallery](#dvr-and-the-gallery)
 - [The stats screen](#the-stats-screen)
 - [The WiFi spectator view](#the-wifi-spectator-view)
+- [Finding a lost quad](#finding-a-lost-quad)
 - [Themes](#themes)
 - [Settings files](#settings-files)
 
@@ -98,6 +99,7 @@ row (like Bind) runs when you press OK.
 | **SYSTEM** | Build, Version, Decoder | read-only |
 | | Screen Mode | Auto, or a mode your screen offers (`WxH @ N Hz`) |
 | | WiFi AP | ON · OFF (see [the spectator view](#the-wifi-spectator-view)) |
+| | Lost Quad Finder | read-only: how old the quad's last GPS position is, with its QR code (see [finding a lost quad](#finding-a-lost-quad)) |
 | | Where you fly | Amateur Licence, Area, Country and Timezone |
 
 **Frame Mode** is how a picture reaches the screen. **SPLIT** is the lowest
@@ -285,6 +287,28 @@ setting is not remembered.
   phone's**.
 
 The page wears your theme too.
+
+## Finding a lost quad
+
+With a GPS on the quad and an fpvOS air unit, the goggle keeps the last position
+the quad reported. When the link has been gone for 5 seconds and the quad was
+armed, or more than 50 m from home, the idle screen shows it: how far and which
+way from home, the coordinates, how old they are, and a QR code that opens the
+map on your phone. The card goes when the quad links up again. A quad you landed
+beside you and unplugged shows no card.
+
+**SYSTEM › Lost Quad Finder** shows the same at any time, also after the goggle
+was switched off.
+
+- It is the last position the goggle **heard**: a quad that flew on without a
+  link is further along. Few satellites mean a rougher position.
+- *Home* is where Betaflight set it, normally where you armed with a GPS fix.
+- The map needs a phone with a data connection. Without one, type the
+  coordinates into an offline map.
+- **A screen recording shows the position** if it runs while the card or the
+  row's code is up: check a clip before you share it. The position is kept in
+  `/etc/kestrel/last-position.yaml` on the card, one position only; it is not in
+  the log or the settings. Delete the file to remove it.
 
 ## Themes
 
