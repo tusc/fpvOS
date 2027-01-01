@@ -10,16 +10,23 @@
 # bring-up, so the speed is checked, and put back, every pass. (The GPIO the
 # device tree calls the fan, GPIO3_B6, does not switch it.)
 #
-# Whenever the temperature cannot be read, and when this stops, the fan goes
+# While SYSTEM > Radio Sensor is ON, kestrel-gnd also leaves the radio's
+# temperature in /run/fpvos-radio.temp every 2 s: "<tenths of a degree> <uptime
+# it was read at>". SMART then runs at whichever of the two asks for more. One
+# older than 15 s, or none, and the SoC's alone decides.
+#
+# Whenever the SoC's temperature cannot be read, and when this stops, the fan goes
 # back to stock's 80 %.
 sysfs=${FPVOS_FAN_SYSFS:-/sys}
 every=${FPVOS_FAN_EVERY:-2}
 mode=${FPVOS_FAN_MODE:-/run/fpvos-fan.mode}
 controller=fe6e0000.pwm
+radio=${FPVOS_FAN_RADIO:-/run/fpvos-radio.temp}
 period=40000        # ns
 stock=80            # %
 
 FAN_MIN=40 FAN_COOL=50 FAN_WARM=65 FAN_HOT=75
+RADIO_COOL=60 RADIO_WARM=70 RADIO_HOT=75
 conf=${FPVOS_FAN_CONF:-/etc/default/fpvos-fan}
 [ -r "$conf" ] && . "$conf"
 
@@ -27,9 +34,13 @@ num() { case $1 in ''|*[!0-9]*) return 1 ;; esac; }
 if ! { num "$FAN_MIN" && num "$FAN_COOL" && num "$FAN_WARM" && num "$FAN_HOT" &&
        [ "$FAN_MIN" -ge 20 ] && [ "$FAN_MIN" -le $stock ] &&
        [ "$FAN_COOL" -lt "$FAN_WARM" ] && [ "$FAN_WARM" -lt "$FAN_HOT" ] &&
-       [ "$FAN_HOT" -le 85 ]; }; then
+       [ "$FAN_HOT" -le 85 ] &&
+       num "$RADIO_COOL" && num "$RADIO_WARM" && num "$RADIO_HOT" &&
+       [ "$RADIO_COOL" -lt "$RADIO_WARM" ] && [ "$RADIO_WARM" -lt "$RADIO_HOT" ] &&
+       [ "$RADIO_HOT" -le 85 ]; }; then
     echo "fpvos-fan: $conf does not make sense, using the defaults" >&2
     FAN_MIN=40 FAN_COOL=50 FAN_WARM=65 FAN_HOT=75
+    RADIO_COOL=60 RADIO_WARM=70 RADIO_HOT=75
 fi
 
 # By the device's name: pwmchip numbers follow probe order.
@@ -76,14 +87,30 @@ temp() {        # whole degrees, or nothing if it cannot be read
     [ $t -gt 0 ] && [ $t -lt 150 ]
 }
 
-speed() {       # speed <degrees>: sets s, the percent
-    if   [ $1 -le $FAN_COOL ]; then s=$FAN_MIN
-    elif [ $1 -lt $FAN_WARM ]; then
-        s=$((FAN_MIN + (stock - FAN_MIN) * ($1 - FAN_COOL) / (FAN_WARM - FAN_COOL)))
-    elif [ $1 -lt $FAN_HOT ]; then
-        s=$((stock + (100 - stock) * ($1 - FAN_WARM) / (FAN_HOT - FAN_WARM)))
+radio_temp() {  # the radio's, whole degrees, or nothing without a fresh one
+    r= then=
+    read -r r then < "$radio" || return 1
+    read -r now _ < /proc/uptime
+    now=${now%%.*}
+    num "$r" && num "$then" && [ $((now - then)) -le 15 ] && [ $((now - then)) -ge -1 ] || return 1
+    r=$((r / 10))
+    [ $r -lt 150 ]
+} 2>/dev/null
+
+speed() {       # speed <degrees> <cool> <warm> <hot>: sets s, the percent
+    if   [ $1 -le $2 ]; then s=$FAN_MIN
+    elif [ $1 -lt $3 ]; then
+        s=$((FAN_MIN + (stock - FAN_MIN) * ($1 - $2) / ($3 - $2)))
+    elif [ $1 -lt $4 ]; then
+        s=$((stock + (100 - stock) * ($1 - $3) / ($4 - $3)))
     else s=100
     fi
+}
+
+# Faster at once; slower only once it is 3 degrees cooler, so that a
+# temperature on the edge does not keep changing the pitch.
+hold() {        # hold <held> <now>: sets h
+    if [ -z "$1" ] || [ $2 -gt $1 ] || [ $2 -le $(($1 - 3)) ]; then h=$2; else h=$1; fi
 }
 
 pause() { sleep "$every" & wait $!; }
@@ -100,17 +127,23 @@ trap 'set_fan $stock' EXIT
 # At stock's speed first, so that the fan is turning before it is slowed.
 set_fan $stock
 pause
-at=
+at= rat=
 while :; do
     if ! smart; then
-        s=$stock at=
+        s=$stock at= rat=
     elif temp; then
-        # Faster at once; slower only once it is 3 degrees cooler, so that a
-        # temperature on the edge does not keep changing the pitch.
-        if [ -z "$at" ] || [ $t -gt $at ] || [ $t -le $((at - 3)) ]; then at=$t; fi
-        speed $at
+        hold "$at" $t; at=$h
+        speed $at $FAN_COOL $FAN_WARM $FAN_HOT
+        if radio_temp; then
+            soc=$s
+            hold "$rat" $r; rat=$h
+            speed $rat $RADIO_COOL $RADIO_WARM $RADIO_HOT
+            [ $s -ge $soc ] || s=$soc
+        else
+            rat=
+        fi
     else
-        s=$stock at= zone=
+        s=$stock at= rat= zone=
     fi
     set_fan $s
     pause

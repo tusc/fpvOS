@@ -113,9 +113,12 @@ from the SoC's temperature: 40 % up to 50 C, 80 % at 65 C, 100 % from 75 C, and
 80 % whenever the temperature cannot be read. The figures are in
 `/etc/default/fpvos-fan`; the menu's choice reaches it in `/run/fpvos-fan.mode`.
 
-The fan does not follow the radio's own temperature. **SYSTEM › Radio Sensor**
-only shows it: an NTC on the radio's spare ADC (channel 4), started with SET
-0x020000c8 {0x8a}, read with GET 0x010000c8 {0x89} and stopped with {0x8b}.
+With **SYSTEM › Radio Sensor** ON, SMART follows the radio's temperature too,
+whichever asks for more: 40 % up to 60 C, 80 % at 70 C, 100 % from 75 C. It is
+an NTC on the radio's spare ADC (channel 4), started with SET 0x020000c8 {0x8a},
+read with GET 0x010000c8 {0x89} and stopped with {0x8b}; kestrel-gnd hands it on
+in `/run/fpvos-radio.temp`. On a bench with video it rose to 56 C in 9 minutes,
+still rising slowly, and going from 50 % to 80 % did not visibly cool it.
 
 ## How it boots
 

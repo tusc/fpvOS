@@ -6,28 +6,28 @@ Subject: [PATCH] SYSTEM > Radio Sensor: the temperature next to the radio (VRX
 
 An NTC next to the radio's front end hangs on its spare ADC. With the row ON
 it is read every 2 s while the digital link runs and shown under INFO, Radio
-Temperature. Read only: the fan does not follow it.
+Temperature. Each reading is also left in /run/fpvos-radio.temp, for fpvOS's
+fan on SMART.
 
-Off by default, and then the radio is never asked: whether the reading costs
-the link anything is not known. The row starts and stops it on a live link, and
-the log says when, for comparing the two.
+Off by default, and then the radio is never asked. Tried on a VRX Pro with
+Open8030: 9 minutes of video at 40 MHz with it ON, nothing lost.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01Tt97jejDHHXcXgqDFEGpiy
 ---
- CMakeLists.txt                 |  1 +
- app/main.cpp                   |  2 +
- base/radio_temp.hpp            | 13 +++++
- hud/osd_menu_rows.cpp          | 14 ++++++
- hud/osd_ui.cpp                 |  2 +
- hud/settings.hpp               |  2 +
- radio/ar8030_link_stats.cpp    |  8 ++++
- radio/radio_temp.hpp           | 88 ++++++++++++++++++++++++++++++++++
- tools/test/radio_temp_test.cpp | 62 ++++++++++++++++++++++++
- ui/menu_caps.hpp               |  1 +
- ui/menu_rows.cpp               |  7 +++
- ui/menu_rows_tests.cpp         |  5 ++
- 12 files changed, 205 insertions(+)
+ CMakeLists.txt                 |   1 +
+ app/main.cpp                   |   2 +
+ base/radio_temp.hpp            |  13 ++++
+ hud/osd_menu_rows.cpp          |  14 ++++
+ hud/osd_ui.cpp                 |   2 +
+ hud/settings.hpp               |   2 +
+ radio/ar8030_link_stats.cpp    |  10 +++
+ radio/radio_temp.hpp           | 113 +++++++++++++++++++++++++++++++++
+ tools/test/radio_temp_test.cpp |  74 +++++++++++++++++++++
+ ui/menu_caps.hpp               |   1 +
+ ui/menu_rows.cpp               |   7 ++
+ ui/menu_rows_tests.cpp         |   5 ++
+ 12 files changed, 244 insertions(+)
  create mode 100644 base/radio_temp.hpp
  create mode 100644 radio/radio_temp.hpp
  create mode 100644 tools/test/radio_temp_test.cpp
@@ -148,7 +148,7 @@ index 76c7602..293d2ce 100644
  
  }  // namespace hud::setting
 diff --git a/radio/ar8030_link_stats.cpp b/radio/ar8030_link_stats.cpp
-index f39cde5..b6dfa7f 100644
+index f39cde5..6bcb14f 100644
 --- a/radio/ar8030_link_stats.cpp
 +++ b/radio/ar8030_link_stats.cpp
 @@ -1,6 +1,7 @@
@@ -159,16 +159,17 @@ index f39cde5..b6dfa7f 100644
  
  using namespace radio;
  
-@@ -376,6 +377,8 @@ void Ar8030Link::stats_run() {
+@@ -376,6 +377,9 @@ void Ar8030Link::stats_run() {
      // small radio requests a pass, next to the resend map's one per 100 ms.
      const uint64_t stats_period = 500;
      uint64_t next_link = 0, next_stats = now_ms() + stats_period, last_stats = 0;
 +    g_radio_temp.store(kRadioTempNone);
++    radio::temp::tell(kRadioTempNone);
 +    radio::temp::Reader temperature;
      std::unique_lock<std::mutex> lk(stats_mu);
      while (!stats_stop) {
          lk.unlock();
-@@ -430,9 +433,14 @@ void Ar8030Link::stats_run() {
+@@ -430,9 +434,15 @@ void Ar8030Link::stats_run() {
          // radio's answer - a lost one held the next picture for a second.
          poll_ap_time();
          poll_resends();
@@ -180,24 +181,27 @@ index f39cde5..b6dfa7f 100644
          stats_cv.wait_for(lk, std::chrono::milliseconds(35), [this] { return stats_stop; });
      }
 +    g_radio_temp.store(kRadioTempNone);
++    radio::temp::tell(kRadioTempNone);
  }
  
  void Ar8030Link::update_stats(size_t frame_size) {
 diff --git a/radio/radio_temp.hpp b/radio/radio_temp.hpp
 new file mode 100644
-index 0000000..1667b1a
+index 0000000..7de197e
 --- /dev/null
 +++ b/radio/radio_temp.hpp
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,113 @@
 +#pragma once
 +// SYSTEM > Radio Sensor (VRX Pro): the temperature next to the radio's front
 +// end, from an NTC on its spare ADC (channel 4), while the digital link runs.
-+// Only read: nothing acts on it. Off unless asked for - whether the reading
-+// costs the link anything is not known, so it starts and stops on a live link,
-+// for comparing the two.
++// Off unless asked for; it starts and stops on a live link. fpvOS's fpvos-fan
++// is told each reading (tell), for SYSTEM > Fan on SMART.
 +#include "base/radio_temp.hpp"
 +#include <cstdint>
 +#include <cstdio>
++#include <ctime>
++#include <string>
++#include <unistd.h>
 +
 +namespace radio::temp {
 +
@@ -221,17 +225,35 @@ index 0000000..1667b1a
 +    return t[11][0] * 10;
 +}
 +
++inline constexpr const char* kFile = "/run/fpvos-radio.temp";
++
++// For fpvos-fan: tenths of a degree and the uptime it was read at, seconds
++// (/proc/uptime's), so that an old one is not taken for the temperature now.
++// Written whole (a rename). kNone: no file.
++inline void tell(int c, const char* path = kFile) {
++    if (c == kNone) { unlink(path); return; }
++    timespec up{};
++    clock_gettime(CLOCK_BOOTTIME, &up);
++    const std::string tmp = std::string(path) + ".tmp";
++    FILE* f = fopen(tmp.c_str(), "we");
++    if (!f) return;
++    const bool wrote = fprintf(f, "%d %lld\n", c, (long long)up.tv_sec) > 0;
++    if (fclose(f) != 0 || !wrote || rename(tmp.c_str(), path) != 0) unlink(tmp.c_str());
++}
++
 +// One bring-up's: a new radio session measures nothing until it is asked.
 +class Reader {
 +public:
++    explicit Reader(const char* file = kFile) : file_(file) {}
 +    // request(id, in, out) -> 0 when the radio answered; both 256 bytes.
 +    template <class Request> void poll(uint64_t now_ms, bool wanted, Request&& request) {
 +        if (!wanted) {
++            if (on_ || gave_up_) say(kNone);
 +            if (on_) {
 +                send(kStop, request);
 +                printf("ar8030: radio temperature: off\n");
 +            }
-+            *this = Reader{};
++            *this = Reader{file_};
 +            g_radio_temp.store(kNone);
 +            return;
 +        }
@@ -249,7 +271,7 @@ index 0000000..1667b1a
 +        const int c = rc == 0 ? tenths(mv) : kNone;
 +        if (c == kNone) { failed(); return; }
 +        fails_ = 0;
-+        g_radio_temp.store(c);
++        say(c);
 +        if (now_ms >= log_ms_) {
 +            log_ms_ = now_ms + 10000;
 +            printf("ar8030: radio temperature: %d.%d C (%d mV)\n", c / 10, c % 10, mv);
@@ -268,9 +290,14 @@ index 0000000..1667b1a
 +    void failed() {
 +        if (++fails_ < 5) return;
 +        gave_up_ = true;
-+        g_radio_temp.store(kNone);
++        say(kNone);
 +        printf("ar8030: radio temperature: no reading, not asked for again\n");
 +    }
++    void say(int c) const {
++        g_radio_temp.store(c);
++        tell(c, file_);
++    }
++    const char* file_;
 +    bool on_ = false, gave_up_ = false;
 +    int fails_ = 0;
 +    uint64_t next_ms_ = 0, log_ms_ = 0;
@@ -279,12 +306,14 @@ index 0000000..1667b1a
 +}  // namespace radio::temp
 diff --git a/tools/test/radio_temp_test.cpp b/tools/test/radio_temp_test.cpp
 new file mode 100644
-index 0000000..7818173
+index 0000000..1a94ed0
 --- /dev/null
 +++ b/tools/test/radio_temp_test.cpp
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,74 @@
 +// radio/radio_temp.hpp: the sensor's table, and what the radio is asked when.
 +#include "radio/radio_temp.hpp"
++#include <cstdlib>
++#include <fstream>
 +#include <vector>
 +
 +static int failed = 0;
@@ -310,8 +339,14 @@ index 0000000..7818173
 +    CHECK(tenths(1134) > 440 && tenths(1134) < 460);
 +    CHECK(tenths(400) == 0 && tenths(0) == kNone && tenths(299) == kNone && tenths(2001) == kNone && tenths(-5) == kNone);
 +
++    char dir[] = "/tmp/radio_temp_XXXXXX";
++    if (!mkdtemp(dir)) return 1;
++    const std::string file = std::string(dir) + "/temp";
++    auto told = [&] { long long c = -1, at = -1; std::ifstream(file) >> c >> at; return std::pair(c, at); };
++    auto uptime = [] { double s = 0; std::ifstream("/proc/uptime") >> s; return s; };
++
 +    Radio r;
-+    Reader t;
++    Reader t(file.c_str());
 +    for (uint64_t ms = 0; ms < 20000; ms += 35) t.poll(ms, false, r);
 +    CHECK(r.asked.empty());                                   // off: the radio never hears of it
 +    t.poll(20000, true, r);
@@ -320,17 +355,19 @@ index 0000000..7818173
 +    CHECK(r.asked.size() == 1);
 +    t.poll(22000, true, r);
 +    CHECK(r.asked.back() == kRead && g_radio_temp == 500);
++    CHECK(told().first == 500 && told().second <= uptime() && told().second > uptime() - 3);
 +    for (uint64_t ms = 22035; ms < 32000; ms += 35) t.poll(ms, true, r);
 +    CHECK(r.asked.size() == 6);                               // one each 2 s
 +    t.poll(32000, false, r);
 +    CHECK(r.asked.back() == kStop && g_radio_temp == kNone);
++    CHECK(access(file.c_str(), F_OK) != 0);
 +    const size_t n = r.asked.size();
 +    t.poll(40000, false, r);
 +    CHECK(r.asked.size() == n);                               // stopped once
 +
 +    // No sensor: it stops asking, and a switch off and on asks again.
 +    Radio none; none.mv = 0;
-+    Reader u;
++    Reader u(file.c_str());
 +    for (uint64_t ms = 0; ms < 60000; ms += 35) u.poll(ms, true, none);
 +    CHECK(none.asked.size() == 6 && g_radio_temp == kNone);          // the start and five reads
 +    u.poll(60000, false, none);
@@ -339,9 +376,11 @@ index 0000000..7818173
 +
 +    // A radio that refuses it is not asked for ever.
 +    Radio refuses; refuses.rc = -95;
-+    Reader v;
++    Reader v(file.c_str());
 +    for (uint64_t ms = 0; ms < 60000; ms += 35) v.poll(ms, true, refuses);
 +    CHECK(refuses.asked == std::vector<int>(5, kStart));
++    rmdir(dir);
++    CHECK(access(dir, F_OK) != 0);                            // nothing left behind
 +    if (!failed) puts("PASS: the radio's temperature");
 +    return failed != 0;
 +}
@@ -358,7 +397,7 @@ index a35e0cf..5953cf3 100644
  
  // What the VIDEO tab lists besides Video Mode, Max Bitrate and the camera's
 diff --git a/ui/menu_rows.cpp b/ui/menu_rows.cpp
-index 3cfb835..311e5ea 100644
+index 3cfb835..3113834 100644
 --- a/ui/menu_rows.cpp
 +++ b/ui/menu_rows.cpp
 @@ -356,6 +356,10 @@ std::vector<MenuRow> system_rows(int zone, const SystemCaps& caps, const UiPrefe
@@ -367,8 +406,8 @@ index 3cfb835..311e5ea 100644
              "as its processor warms: 40% up to 50 C, 80% at 65 C, 100% from 75 C. The figure beside it is the speed now."));
 +    if (caps.radio_temp)
 +        rows.push_back(external("radio_sensor", "Radio Sensor",
-+            "ON: reads the temperature next to the radio and shows it under INFO, Radio Temperature. The fan does not "
-+            "follow it. New, and it might cost the link something: compare the link with it ON and OFF."));
++            "ON: reads the temperature next to the radio and shows it under INFO, Radio Temperature. Fan on SMART "
++            "then also speeds up for a hot radio: from 60 C, 80% at 70 C, 100% from 75 C."));
      heading("WHERE YOU FLY");
      rows.push_back(external("licence", "Amateur Licence",
          "Whether you hold an amateur radio licence. With it, the amateur band of your country's ITU region "
